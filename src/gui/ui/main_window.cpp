@@ -56,6 +56,9 @@ MainWindow::MainWindow(QWidget* parent, webclip::WebClipController* controller)
         if (bannerWidget_) {
             updateBannerStyle();
         }
+        if (offerBannerWidget_) {
+            updateOfferBannerStyle();
+        }
         update();
     });
 }

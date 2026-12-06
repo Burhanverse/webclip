@@ -146,38 +146,51 @@ void FileDownloadManager::worker_loop() {
     }
 }
 
+HttpClient* FileDownloadManager::resolve_worker_client(const FileOfferTask& task) {
+    std::string host = task.host;
+    int port = task.port;
+    std::string code = task.pairing_code;
+    bool use_https = task.use_https;
+    bool insecure = task.insecure;
+    std::string cid = task.client_id;
+    {
+        std::lock_guard<std::mutex> lock(client_mutex_);
+        if (client_) {
+            host = client_->get_host();
+            port = client_->get_port();
+            code = client_->get_code();
+            use_https = client_->get_use_https();
+            insecure = client_->get_insecure();
+            if (cid.empty()) {
+                cid = client_->get_client_id();
+            }
+        }
+    }
+    if (host.empty()) {
+        return nullptr;
+    }
+    if (!worker_client_
+        || worker_client_->get_host() != host
+        || worker_client_->get_port() != port
+        || worker_client_->get_code() != code
+        || worker_client_->get_use_https() != use_https
+        || worker_client_->get_insecure() != insecure
+        || worker_client_->get_client_id() != cid) {
+        worker_client_ = std::make_unique<HttpClient>(host, port, code, use_https, insecure, cid);
+    }
+    worker_client_->set_low_speed_options(low_speed_limit_, low_speed_time_);
+    return worker_client_.get();
+}
+
 bool FileDownloadManager::process_single_task(const FileOfferTask& task) {
     if (cancel_current_flag_.load() || stop_flag_.load()) {
         return false;
     }
-    std::unique_ptr<HttpClient> client;
-    if (!task.host.empty()) {
-        client = std::make_unique<HttpClient>(
-            task.host,
-            task.port,
-            task.pairing_code,
-            task.use_https,
-            task.insecure,
-            task.client_id
-        );
-    } else {
-        std::lock_guard<std::mutex> lock(client_mutex_);
-        if (client_) {
-            client = std::make_unique<HttpClient>(
-                client_->get_host(),
-                client_->get_port(),
-                client_->get_code(),
-                client_->get_use_https(),
-                client_->get_insecure(),
-                client_->get_client_id()
-            );
-        }
-    }
+    HttpClient* client = resolve_worker_client(task);
     if (!client) {
         report_failure(task, task.name, "No active connection to phone");
         return false;
     }
-    client->set_low_speed_options(low_speed_limit_, low_speed_time_);
 
     QString download_dir = get_download_directory();
     if (!QDir().mkpath(download_dir)) {
@@ -220,6 +233,10 @@ bool FileDownloadManager::process_single_task(const FileOfferTask& task) {
     bool download_success = false;
 
     while (!stop_flag_.load() && !cancel_current_flag_.load() && retry_count < max_retries) {
+        HttpClient* live_client = resolve_worker_client(task);
+        if (live_client) {
+            client = live_client;
+        }
         int http_code = 0;
         int retry_after = 0;
 

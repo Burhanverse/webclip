@@ -31,17 +31,9 @@ SyncManager::SyncManager(SyncConfig config, std::unique_ptr<IClipboard> clipboar
         config_.client_id
     );
 
-    download_manager_ = std::make_unique<FileDownloadManager>();
-    download_manager_->set_client(std::shared_ptr<HttpClient>(client_.get(), [](HttpClient*){}));
-    download_manager_->set_progress_callback([](const std::string&, int index, int total, int64_t, int64_t, const std::string& name) {
-        std::cout << "[file] Downloading (" << index << "/" << total << "): " << name << std::endl;
-    });
-    download_manager_->set_completion_callback([](const std::string&, int total_files) {
-        std::cout << "[file] Received " << total_files << (total_files == 1 ? " file." : " files.") << std::endl;
-    });
-    download_manager_->set_failure_callback([](const std::string& file_name, const std::string& reason) {
-        std::cerr << "[file error] Failed to download " << file_name << ": " << reason << std::endl;
-    });
+    if (download_manager_) {
+        download_manager_->set_client(std::shared_ptr<HttpClient>(client_.get(), [](HttpClient*){}));
+    }
 }
 
 SyncManager::~SyncManager() {
@@ -191,6 +183,17 @@ void SyncManager::handle_sse_event(const SseEvent& event) {
         task.insecure = config_.insecure;
         task.pairing_code = config_.code;
 
+        if (!task.batch_id.empty()
+            && task.batch_id.rfind("single_", 0) != 0
+            && client_
+            && accepted_offer_batches_.find(task.batch_id) == accepted_offer_batches_.end()) {
+            HttpResponse resp = client_->post_json("/files/offer/" + task.batch_id + "/respond", "{\"accept\":true}", 5L);
+            if (resp.status_code != 200 && resp.status_code != 404) {
+                std::cerr << "[file error] Failed to accept offer " << task.batch_id << " (HTTP " << resp.status_code << ")" << std::endl;
+                return;
+            }
+            accepted_offer_batches_.insert(task.batch_id);
+        }
         if (download_manager_) {
             download_manager_->enqueue_task(std::move(task));
         }
@@ -284,17 +287,9 @@ void SyncManager::run() {
         config_.client_id
     );
 
-    download_manager_ = std::make_unique<FileDownloadManager>();
-    download_manager_->set_client(std::shared_ptr<HttpClient>(client_.get(), [](HttpClient*){}));
-    download_manager_->set_progress_callback([](const std::string&, int index, int total, int64_t, int64_t, const std::string& name) {
-        std::cout << "[file] Downloading (" << index << "/" << total << "): " << name << std::endl;
-    });
-    download_manager_->set_completion_callback([](const std::string&, int total_files) {
-        std::cout << "[file] Received " << total_files << (total_files == 1 ? " file." : " files.") << std::endl;
-    });
-    download_manager_->set_failure_callback([](const std::string& file_name, const std::string& reason) {
-        std::cerr << "[file error] Failed to download " << file_name << ": " << reason << std::endl;
-    });
+    if (download_manager_) {
+        download_manager_->set_client(std::shared_ptr<HttpClient>(client_.get(), [](HttpClient*){}));
+    }
 
     HttpResponse initial_state = client_->get_state();
     if (initial_state.status_code == 200) {

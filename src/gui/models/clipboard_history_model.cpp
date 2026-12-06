@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QSaveFile>
 #include <QStringList>
 #include <QUrl>
 #include <QByteArray>
@@ -55,7 +56,50 @@ void pruneTextSpillDir(int maxFiles) {
 
 ClipboardHistoryModel::ClipboardHistoryModel(QObject* parent)
     : QAbstractListModel(parent) {
+    saveTimer_ = new QTimer(this);
+    saveTimer_->setSingleShot(true);
+    saveTimer_->setInterval(300);
+    connect(saveTimer_, &QTimer::timeout, this, [this]() {
+        saveHistory();
+    });
     loadHistory();
+}
+
+ClipboardHistoryModel::~ClipboardHistoryModel() {
+    if (saveTimer_ && saveTimer_->isActive()) {
+        saveTimer_->stop();
+        saveHistory();
+    }
+}
+
+void ClipboardHistoryModel::scheduleSaveHistory() {
+    if (saveTimer_) {
+        saveTimer_->start();
+    } else {
+        saveHistory();
+    }
+}
+
+void ClipboardHistoryModel::evictOldestIfFull() {
+    if (items_.size() < maxClips()) {
+        return;
+    }
+    int evictIdx = -1;
+    for (int i = 0; i < items_.size(); ++i) {
+        const auto& it = items_[i];
+        if (it.type == ClipType::File && (it.fileStatus == FileStatus::Pending || it.fileStatus == FileStatus::Transferring)) {
+            continue;
+        }
+        evictIdx = i;
+        break;
+    }
+    if (evictIdx < 0) {
+        return;
+    }
+    removeSpillFileLocked(items_.at(evictIdx).id);
+    beginRemoveRows(QModelIndex(), evictIdx, evictIdx);
+    items_.removeAt(evictIdx);
+    endRemoveRows();
 }
 
 int ClipboardHistoryModel::rowCount(const QModelIndex& parent) const {
@@ -95,6 +139,7 @@ QVariant ClipboardHistoryModel::data(const QModelIndex& index, int role) const {
         case FileStatusRole: return static_cast<int>(item.fileStatus);
         case BytesTransferredRole: return item.bytesTransferred;
         case TransferIdRole: return item.transferId;
+        case TransferStartMsRole: return item.transferStartMs;
         default: return QVariant();
     }
 }
@@ -126,6 +171,7 @@ QHash<int, QByteArray> ClipboardHistoryModel::roleNames() const {
     roles[FileStatusRole] = "fileStatus";
     roles[BytesTransferredRole] = "bytesTransferred";
     roles[TransferIdRole] = "transferId";
+    roles[TransferStartMsRole] = "transferStartMs";
     return roles;
 }
 
@@ -141,12 +187,7 @@ void ClipboardHistoryModel::addClip(const QString& text, const QString& source) 
         }
     }
 
-    if (items_.size() >= maxClips()) {
-        removeSpillFileLocked(items_.first().id);
-        beginRemoveRows(QModelIndex(), 0, 0);
-        items_.removeFirst();
-        endRemoveRows();
-    }
+    evictOldestIfFull();
 
     int newIndex = items_.size();
     beginInsertRows(QModelIndex(), newIndex, newIndex);
@@ -186,11 +227,7 @@ void ClipboardHistoryModel::addClipImage(const QString& imageData, const QString
         return;
     }
 
-    if (items_.size() >= maxClips()) {
-        beginRemoveRows(QModelIndex(), 0, 0);
-        items_.removeFirst();
-        endRemoveRows();
-    }
+    evictOldestIfFull();
 
     QString finalImageUrl = imageData;
     int imgSize = size > 0 ? size : imageData.length();
@@ -247,12 +284,7 @@ void ClipboardHistoryModel::addClipImage(const QString& imageData, const QString
 void ClipboardHistoryModel::addClipFile(const QString& fileName, qint64 fileSize, const QString& localFilePath, const QString& mimeType, const QString& source, const QString& batchId, int batchIndex, int batchTotal, FileStatus status, const QString& transferId) {
     if (fileName.isEmpty()) return;
 
-    if (items_.size() >= maxClips()) {
-        removeSpillFileLocked(items_.first().id);
-        beginRemoveRows(QModelIndex(), 0, 0);
-        items_.removeFirst();
-        endRemoveRows();
-    }
+    evictOldestIfFull();
 
     int newIndex = items_.size();
     beginInsertRows(QModelIndex(), newIndex, newIndex);
@@ -272,10 +304,11 @@ void ClipboardHistoryModel::addClipFile(const QString& fileName, qint64 fileSize
     item.batchTotal = batchTotal;
     item.fileStatus = status;
     item.bytesTransferred = (status == FileStatus::Completed) ? fileSize : 0;
+    item.transferStartMs = (status == FileStatus::Transferring) ? item.timestamp : 0;
     items_.append(item);
     endInsertRows();
     emit countChanged();
-    saveHistory();
+    scheduleSaveHistory();
 }
 
 void ClipboardHistoryModel::updateFileStatus(const QString& id, FileStatus status, qint64 bytesTransferred) {
@@ -288,7 +321,7 @@ void ClipboardHistoryModel::updateFileStatus(const QString& id, FileStatus statu
             }
             emit dataChanged(index(i), index(i));
             if (status == FileStatus::Completed) {
-                saveHistory();
+                scheduleSaveHistory();
             }
             return;
         }
@@ -304,7 +337,7 @@ void ClipboardHistoryModel::updateFileStatusByBatch(const QString& batchId, File
         }
     }
     if (status == FileStatus::Completed) {
-        saveHistory();
+        scheduleSaveHistory();
     }
 }
 
@@ -344,6 +377,9 @@ void ClipboardHistoryModel::updateFileProgress(const QString& batchId, int index
         auto& item = items_[matchedRow];
         if (item.transferId.isEmpty() && !transferId.isEmpty()) {
             item.transferId = transferId;
+        }
+        if (item.transferStartMs == 0) {
+            item.transferStartMs = QDateTime::currentMSecsSinceEpoch();
         }
         item.fileStatus = FileStatus::Transferring;
         item.bytesTransferred = bytesTransferred;
@@ -407,7 +443,7 @@ void ClipboardHistoryModel::updateFileCompleted(const QString& batchId, int inde
             item.mimeType = mimeType;
         }
         emit dataChanged(this->index(matchedRow), this->index(matchedRow));
-        saveHistory();
+        scheduleSaveHistory();
         return;
     }
     addClipFile(fileName, fileSize, localFilePath, mimeType, QStringLiteral("phone"), batchId, index > 0 ? index : 1, (index > 0 ? index : 1), FileStatus::Completed, transferId);
@@ -423,7 +459,7 @@ void ClipboardHistoryModel::updateFileFailed(const QString& batchId, const QStri
             if (item.transferId == transferId) {
                 item.fileStatus = FileStatus::Failed;
                 emit dataChanged(this->index(i), this->index(i));
-                saveHistory();
+                scheduleSaveHistory();
                 return;
             }
         }
@@ -449,7 +485,7 @@ void ClipboardHistoryModel::updateFileFailed(const QString& batchId, const QStri
         }
     }
     if (changed) {
-        saveHistory();
+        scheduleSaveHistory();
     }
 }
 
@@ -465,7 +501,7 @@ void ClipboardHistoryModel::cancelActiveTransfers() {
         }
     }
     if (changed) {
-        saveHistory();
+        scheduleSaveHistory();
     }
 }
 
@@ -494,6 +530,9 @@ void ClipboardHistoryModel::removeClipById(const QString& clipId) {
 
 void ClipboardHistoryModel::clear() {
     if (items_.isEmpty()) return;
+    if (saveTimer_ && saveTimer_->isActive()) {
+        saveTimer_->stop();
+    }
     for (const ClipItem& item : items_) {
         removeSpillFileLocked(item.id);
     }
@@ -580,7 +619,7 @@ void ClipboardHistoryModel::saveHistory() const {
     for (const ClipItem& item : items_) {
         if (item.type != ClipType::File) continue;
         if (item.fileStatus != FileStatus::Completed) continue;
-        if (item.localFilePath.isEmpty() || !QFileInfo::exists(item.localFilePath)) continue;
+        if (item.localFilePath.isEmpty()) continue;
 
         QJsonObject obj;
         obj.insert(QStringLiteral("id"), item.id);
@@ -601,10 +640,10 @@ void ClipboardHistoryModel::saveHistory() const {
     }
 
     QJsonDocument doc(arr);
-    QFile file(path);
-    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    QSaveFile file(path);
+    if (file.open(QIODevice::WriteOnly)) {
         file.write(doc.toJson(QJsonDocument::Compact));
-        file.close();
+        file.commit();
     }
 }
 

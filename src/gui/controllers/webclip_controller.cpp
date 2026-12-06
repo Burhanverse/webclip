@@ -1619,6 +1619,19 @@ void WebClipController::onClipboardDataChanged() {
                              (QGuiApplication::focusWindow() != nullptr);
     QString current;
     if ((!isWayland || isAppActive) && QGuiApplication::clipboard()) {
+        const QMimeData* mime = QGuiApplication::clipboard()->mimeData(QClipboard::Clipboard);
+        if (mime && mime->hasUrls() && !mime->hasImage()) {
+            bool hasLocalNonImageFile = false;
+            for (const QUrl& url : mime->urls()) {
+                if (url.isLocalFile()) {
+                    hasLocalNonImageFile = true;
+                    break;
+                }
+            }
+            if (hasLocalNonImageFile) {
+                return;
+            }
+        }
         current = QGuiApplication::clipboard()->text(QClipboard::Clipboard);
     }
     WEBCLIP_LOG(QStringLiteral("[Clipboard:QClipboardRead] raw='") + escapeForLog(current, 40) + QStringLiteral("'"));
@@ -1676,6 +1689,21 @@ void WebClipController::handleNativeImage(ClipboardImage img) {
 void WebClipController::handleNativeText(QString current) {
     int64_t nowMs = QDateTime::currentMSecsSinceEpoch();
     if (current.trimmed().isEmpty()) return;
+
+    {
+        const QStringList lines = current.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        bool allFileUrls = !lines.isEmpty();
+        for (const QString& rawLine : lines) {
+            QString trimmed = rawLine.trimmed();
+            if (!trimmed.startsWith(QLatin1String("file://"), Qt::CaseInsensitive)) {
+                allFileUrls = false;
+                break;
+            }
+        }
+        if (allFileUrls) {
+            return;
+        }
+    }
 
     int controlCharCount = 0;
     for (QChar ch : current) {
@@ -1834,7 +1862,7 @@ void WebClipController::startWaylandWatcher(bool initial) {
 
     QStringList args;
     args << QStringLiteral("--watch") << QStringLiteral("sh") << QStringLiteral("-c")
-         << QString::fromUtf8(R"(types=$(wl-paste --list-types 2>/dev/null); case "$types" in *"image/"*) cat >/dev/null; printf '__WEBCLIP_IMAGE__\0' ;; *"text/plain;charset=utf-8"*|*"text/plain"*) cat; printf '\0' ;; *) cat >/dev/null ;; esac)");
+         << QString::fromUtf8(R"(types=$(wl-paste --list-types 2>/dev/null); case "$types" in *"image/"*) cat >/dev/null; printf '__WEBCLIP_IMAGE__\0' ;; *"text/uri-list"*) cat >/dev/null ;; *"text/plain;charset=utf-8"*|*"text/plain"*) cat; printf '\0' ;; *) cat >/dev/null ;; esac)");
 
     waylandWatcherProcess_->start(wlPasteBin, args);
     if (initial) {
@@ -2056,19 +2084,30 @@ bool WebClipController::uploadFiles(const QStringList& filePaths) {
         return false;
     }
     QStringList validFiles;
+    int skippedCount = 0;
     for (const QString& path : filePaths) {
         QFileInfo fi(path);
+        if (fi.isSymLink() && !fi.exists()) {
+            skippedCount++;
+            continue;
+        }
         if (fi.exists() && fi.isFile() && fi.isReadable()) {
             validFiles.append(path);
+        } else {
+            skippedCount++;
         }
+    }
+    if (skippedCount > 0) {
+        emit showToast(QStringLiteral("Skipped %1 invalid or unreadable file(s)").arg(skippedCount), true);
     }
     if (validFiles.isEmpty()) {
         emit showToast(QStringLiteral("No valid files to send"), true);
         return false;
     }
-    if (validFiles.size() > 500) {
-        emit showToast(QStringLiteral("Transfer capped at 500 files per batch"), true);
-        validFiles = validFiles.mid(0, 500);
+    constexpr int kMaxFilesPerBatch = 200;
+    if (validFiles.size() > kMaxFilesPerBatch) {
+        emit showToast(QStringLiteral("Only the first %1 files can be sent at once").arg(kMaxFilesPerBatch), true);
+        validFiles = validFiles.mid(0, kMaxFilesPerBatch);
     }
     if (!uploadManager_) {
         return false;
@@ -2076,23 +2115,32 @@ bool WebClipController::uploadFiles(const QStringList& filePaths) {
     lastAnnouncedUploadIndex_ = -1;
     QString batchId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     int total = validFiles.size();
-    std::vector<FileUploadResult> batchFiles;
+    auto batchFiles = std::make_shared<std::vector<FileUploadResult>>();
     int64_t batchTotalSize = 0;
-    batchFiles.reserve(total);
+    batchFiles->reserve(total);
+    QMimeDatabase mimeDb;
+    QStringList uploadIds;
+    uploadIds.reserve(total);
     for (const QString& filePath : validFiles) {
         QFileInfo fi(filePath);
-        batchFiles.push_back({fi.fileName().toStdString(), filePath.toStdString(), fi.size()});
+        QString uploadId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        uploadIds.append(uploadId);
+        batchFiles->push_back({fi.fileName().toStdString(), filePath.toStdString(), fi.size(), uploadId.toStdString()});
         batchTotalSize += fi.size();
     }
     for (int i = 0; i < total; ++i) {
         const QString& filePath = validFiles.at(i);
         QFileInfo fi(filePath);
-        QString uploadId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString& uploadId = uploadIds.at(i);
+        QString detectedMime = mimeDb.mimeTypeForFile(fi).name();
+        if (detectedMime.isEmpty()) {
+            detectedMime = QStringLiteral("application/octet-stream");
+        }
         clipModel_.addClipFile(
             fi.fileName(),
             fi.size(),
             filePath,
-            QStringLiteral("application/octet-stream"),
+            detectedMime,
             QStringLiteral("desktop"),
             batchId,
             i + 1,
@@ -2122,7 +2170,53 @@ bool WebClipController::uploadFiles(const QStringList& filePaths) {
     return true;
 }
 
+void WebClipController::retryFileUpload(const QString& clipId) {
+    if (clipId.isEmpty()) {
+        return;
+    }
+    for (int i = 0; i < clipModel_.rowCount(); ++i) {
+        const ClipItem* item = clipModel_.getItem(i);
+        if (item && item->id == clipId && item->type == ClipType::File && !item->localFilePath.isEmpty()) {
+            uploadFiles(QStringList() << item->localFilePath);
+            return;
+        }
+    }
+}
+
 void WebClipController::cancelTransfers() {
+    QSet<QString> batchIds;
+    for (int i = 0; i < clipModel_.rowCount(); ++i) {
+        const ClipItem* item = clipModel_.getItem(i);
+        if (item && item->type == ClipType::File
+            && (item->fileStatus == FileStatus::Pending || item->fileStatus == FileStatus::Transferring)
+            && !item->batchId.isEmpty()
+            && !item->batchId.startsWith(QLatin1String("single_"))) {
+            batchIds.insert(item->batchId);
+        }
+    }
+    for (auto it = pendingIncomingBatches_.begin(); it != pendingIncomingBatches_.end(); ++it) {
+        auto ctx = it.value();
+        if (ctx) {
+            if (!ctx->batchId.isEmpty() && !ctx->batchId.startsWith(QLatin1String("single_"))) {
+                batchIds.insert(ctx->batchId);
+            }
+            if (ctx->debounceTimer) {
+                ctx->debounceTimer->stop();
+                ctx->debounceTimer->deleteLater();
+                ctx->debounceTimer = nullptr;
+            }
+            if (ctx->expiryTimer) {
+                ctx->expiryTimer->stop();
+                ctx->expiryTimer->deleteLater();
+                ctx->expiryTimer = nullptr;
+            }
+        }
+    }
+    pendingIncomingBatches_.clear();
+    offerBannerQueue_.clear();
+    activeOfferBannerBatchId_.clear();
+    emit hideOfferBanner();
+
     if (downloadManager_) {
         downloadManager_->cancel_all();
     }
@@ -2131,6 +2225,20 @@ void WebClipController::cancelTransfers() {
     }
     clipModel_.cancelActiveTransfers();
     emit activeTransfersChanged(false);
+
+    auto client = httpClient_;
+    if (client && !batchIds.isEmpty()) {
+        std::vector<std::string> ids;
+        ids.reserve(batchIds.size());
+        for (const QString& id : batchIds) {
+            ids.push_back(id.toStdString());
+        }
+        QThreadPool::globalInstance()->start([client, ids = std::move(ids)]() {
+            for (const std::string& bId : ids) {
+                client->delete_request("/files/batch/" + bId, 5L);
+            }
+        });
+    }
 }
 
 bool WebClipController::hasActiveTransfers() const {
@@ -2141,37 +2249,54 @@ bool WebClipController::hasActiveTransfers() const {
 
 void WebClipController::acceptFileOffer(const QString& batchId) {
     clipModel_.updateFileStatusByBatch(batchId, FileStatus::Transferring);
-    emit hideOfferBanner();
-    auto client = httpClient_;
-    if (client && !batchId.isEmpty()) {
-        std::string bId = batchId.toStdString();
-        QThreadPool::globalInstance()->start([client, bId]() {
-            std::string path = "/files/offer/" + bId + "/respond";
-            client->post_json(path, "{\"accept\":true}", 5L);
-        });
-    }
+    dismissOfferBannerForBatch(batchId);
     auto it = pendingIncomingBatches_.find(batchId);
-    if (it != pendingIncomingBatches_.end()) {
-        auto ctx = it.value();
-        if (ctx->expiryTimer) {
-            ctx->expiryTimer->stop();
-            ctx->expiryTimer->deleteLater();
-            ctx->expiryTimer = nullptr;
-        }
-        if (downloadManager_) {
-            for (auto& task : ctx->tasks) {
-                downloadManager_->enqueue_task(std::move(task));
+    if (it == pendingIncomingBatches_.end()) {
+        return;
+    }
+    auto ctx = it.value();
+    if (ctx->expiryTimer) {
+        ctx->expiryTimer->stop();
+        ctx->expiryTimer->deleteLater();
+        ctx->expiryTimer = nullptr;
+    }
+    auto tasks = std::move(ctx->tasks);
+    pendingIncomingBatches_.erase(it);
+
+    auto client = httpClient_;
+    auto dm = downloadManager_;
+    QPointer<WebClipController> self(this);
+    const bool needsRespond = client && !batchId.isEmpty() && !batchId.startsWith(QLatin1String("single_"));
+    if (needsRespond) {
+        std::string bId = batchId.toStdString();
+        QThreadPool::globalInstance()->start([self, client, dm, bId, batchId, tasks = std::move(tasks)]() mutable {
+            HttpResponse resp = client->post_json("/files/offer/" + bId + "/respond", "{\"accept\":true}", 5L);
+            if (resp.status_code != 200 && resp.status_code != 404) {
+                QMetaObject::invokeMethod(self.data(), [self, batchId, resp]() {
+                    if (!self) return;
+                    self->clipModel_.updateFileStatusByBatch(batchId, FileStatus::Failed);
+                    emit self->showToast(QStringLiteral("Failed to accept file offer (HTTP %1)").arg(resp.status_code), true);
+                });
+                return;
             }
+            if (dm) {
+                for (auto& task : tasks) {
+                    dm->enqueue_task(std::move(task));
+                }
+            }
+        });
+    } else if (dm) {
+        for (auto& task : tasks) {
+            dm->enqueue_task(std::move(task));
         }
-        pendingIncomingBatches_.erase(it);
     }
 }
 
 void WebClipController::declineFileOffer(const QString& batchId) {
     clipModel_.updateFileStatusByBatch(batchId, FileStatus::Cancelled);
-    emit hideOfferBanner();
+    dismissOfferBannerForBatch(batchId);
     auto client = httpClient_;
-    if (client && !batchId.isEmpty()) {
+    if (client && !batchId.isEmpty() && !batchId.startsWith(QLatin1String("single_"))) {
         std::string bId = batchId.toStdString();
         QThreadPool::globalInstance()->start([client, bId]() {
             std::string path = "/files/offer/" + bId + "/respond";
@@ -2194,16 +2319,69 @@ void WebClipController::onIncomingBatchExpired(const QString& batchId) {
     declineFileOffer(batchId);
 }
 
+void WebClipController::showNextOfferBanner() {
+    if (!activeOfferBannerBatchId_.isEmpty() || offerBannerQueue_.isEmpty()) {
+        return;
+    }
+    PendingOfferBanner next = offerBannerQueue_.takeFirst();
+    activeOfferBannerBatchId_ = next.batchId;
+    emit showOfferBanner(next.batchId, next.title, next.details);
+}
+
+void WebClipController::dismissOfferBannerForBatch(const QString& batchId) {
+    for (int i = offerBannerQueue_.size() - 1; i >= 0; --i) {
+        if (offerBannerQueue_.at(i).batchId == batchId) {
+            offerBannerQueue_.removeAt(i);
+        }
+    }
+    if (activeOfferBannerBatchId_ == batchId || activeOfferBannerBatchId_.isEmpty()) {
+        activeOfferBannerBatchId_.clear();
+        emit hideOfferBanner();
+        showNextOfferBanner();
+    }
+}
+
 void WebClipController::onIncomingFileOfferReceived(const FileOfferTask& task) {
     QString bId = QString::fromStdString(task.batch_id);
     if (bId.isEmpty()) {
         bId = QStringLiteral("single_") + QString::fromStdString(task.token);
     }
+    QString tok = QString::fromStdString(task.token);
     auto& ctx = pendingIncomingBatches_[bId];
     if (!ctx) {
         ctx = std::make_shared<IncomingBatchContext>();
         ctx->batchId = bId;
     }
+    if (!tok.isEmpty() && ctx->seenTokens.contains(tok)) {
+        return;
+    }
+    if (!tok.isEmpty()) {
+        ctx->seenTokens.insert(tok);
+    }
+
+    if (ctx->debounced) {
+        int nextIdx = static_cast<int>(ctx->tasks.size()) + 1;
+        int nextTotal = std::max(ctx->expectedTotal, nextIdx);
+        FileOfferTask t = task;
+        t.index = nextIdx;
+        t.total = nextTotal;
+        ctx->tasks.push_back(t);
+        ctx->totalBytes += t.size;
+        clipModel_.addClipFile(
+            QString::fromStdString(t.name),
+            t.size,
+            QString(),
+            QString::fromStdString(t.mime_type),
+            QStringLiteral("phone"),
+            bId,
+            nextIdx,
+            nextTotal,
+            askReceiveFiles_ ? FileStatus::Pending : FileStatus::Transferring,
+            QString::fromStdString(t.token)
+        );
+        return;
+    }
+
     ctx->tasks.push_back(task);
     ctx->totalBytes += task.size;
     if (task.total > 0) {
@@ -2232,6 +2410,8 @@ void WebClipController::onIncomingBatchDebounced(const QString& batchId) {
     auto it = pendingIncomingBatches_.find(batchId);
     if (it == pendingIncomingBatches_.end()) return;
     auto ctx = it.value();
+    if (ctx->debounced) return;
+    ctx->debounced = true;
     if (ctx->debounceTimer) {
         ctx->debounceTimer->stop();
         ctx->debounceTimer->deleteLater();
@@ -2239,13 +2419,6 @@ void WebClipController::onIncomingBatchDebounced(const QString& batchId) {
     }
 
     if (!askReceiveFiles_) {
-        auto client = httpClient_;
-        if (client) {
-            std::string bId = batchId.toStdString();
-            QThreadPool::globalInstance()->start([client, bId]() {
-                client->post_json("/files/offer/" + bId + "/respond", "{\"accept\":true}", 5L);
-            });
-        }
         int count = static_cast<int>(ctx->tasks.size());
         for (int i = 0; i < count; ++i) {
             auto& t = ctx->tasks[i];
@@ -2264,12 +2437,35 @@ void WebClipController::onIncomingBatchDebounced(const QString& batchId) {
                 QString::fromStdString(t.token)
             );
         }
-        if (downloadManager_) {
-            for (auto& task : ctx->tasks) {
-                downloadManager_->enqueue_task(std::move(task));
+        auto tasks = std::move(ctx->tasks);
+        pendingIncomingBatches_.erase(it);
+        auto client = httpClient_;
+        auto dm = downloadManager_;
+        QPointer<WebClipController> self(this);
+        const bool needsRespond = client && !batchId.isEmpty() && !batchId.startsWith(QLatin1String("single_"));
+        if (needsRespond) {
+            std::string bId = batchId.toStdString();
+            QThreadPool::globalInstance()->start([self, client, dm, bId, batchId, tasks = std::move(tasks)]() mutable {
+                HttpResponse resp = client->post_json("/files/offer/" + bId + "/respond", "{\"accept\":true}", 5L);
+                if (resp.status_code != 200 && resp.status_code != 404) {
+                    QMetaObject::invokeMethod(self.data(), [self, batchId, resp]() {
+                        if (!self) return;
+                        self->clipModel_.updateFileStatusByBatch(batchId, FileStatus::Failed);
+                        emit self->showToast(QStringLiteral("Failed to accept file offer (HTTP %1)").arg(resp.status_code), true);
+                    });
+                    return;
+                }
+                if (dm) {
+                    for (auto& task : tasks) {
+                        dm->enqueue_task(std::move(task));
+                    }
+                }
+            });
+        } else if (dm) {
+            for (auto& task : tasks) {
+                dm->enqueue_task(std::move(task));
             }
         }
-        pendingIncomingBatches_.erase(it);
         return;
     }
 
@@ -2307,7 +2503,8 @@ void WebClipController::onIncomingBatchDebounced(const QString& batchId) {
         );
     }
 
-    emit showOfferBanner(batchId, title, details);
+    offerBannerQueue_.append({batchId, title, details});
+    showNextOfferBanner();
 
     ctx->expiryTimer = new QTimer(this);
     ctx->expiryTimer->setSingleShot(true);

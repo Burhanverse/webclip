@@ -13,6 +13,7 @@
 #include <QStandardPaths>
 #include <QCryptographicHash>
 #include <QImage>
+#include <QSet>
 #include <memory>
 #include <atomic>
 #include <mutex>
@@ -119,6 +120,7 @@ public:
     Q_INVOKABLE bool pushImageBytes(const QByteArray& bytes, const QString& mimeType = "image/png", const QString& clipId = "");
     Q_INVOKABLE bool pushCurrentClipboard();
     Q_INVOKABLE bool uploadFiles(const QStringList& filePaths);
+    Q_INVOKABLE void retryFileUpload(const QString& clipId);
     Q_INVOKABLE void cancelTransfers();
     Q_INVOKABLE bool hasActiveTransfers() const;
     Q_INVOKABLE void acceptFileOffer(const QString& batchId);
@@ -280,14 +282,26 @@ private:
         int64_t totalBytes = 0;
         QTimer* debounceTimer = nullptr;
         QTimer* expiryTimer = nullptr;
+        bool debounced = false;
+        QSet<QString> seenTokens;
+    };
+
+    struct PendingOfferBanner {
+        QString batchId;
+        QString title;
+        QString details;
     };
 
     bool askReceiveFiles_ = true;
     QHash<QString, std::shared_ptr<IncomingBatchContext>> pendingIncomingBatches_;
+    QList<PendingOfferBanner> offerBannerQueue_;
+    QString activeOfferBannerBatchId_;
 
     void onIncomingFileOfferReceived(const FileOfferTask& task);
     void onIncomingBatchDebounced(const QString& batchId);
     void onIncomingBatchExpired(const QString& batchId);
+    void showNextOfferBanner();
+    void dismissOfferBannerForBatch(const QString& batchId);
 
     MatugenWatcher matugenWatcher_;
 };

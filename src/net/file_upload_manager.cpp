@@ -124,38 +124,51 @@ void FileUploadManager::worker_loop() {
     }
 }
 
+HttpClient* FileUploadManager::resolve_worker_client(const FileUploadTask& task) {
+    std::string host = task.host;
+    int port = task.port;
+    std::string code = task.pairing_code;
+    bool use_https = task.use_https;
+    bool insecure = task.insecure;
+    std::string cid = task.client_id;
+    {
+        std::lock_guard<std::mutex> lock(client_mutex_);
+        if (client_) {
+            host = client_->get_host();
+            port = client_->get_port();
+            code = client_->get_code();
+            use_https = client_->get_use_https();
+            insecure = client_->get_insecure();
+            if (cid.empty()) {
+                cid = client_->get_client_id();
+            }
+        }
+    }
+    if (host.empty()) {
+        return nullptr;
+    }
+    if (!worker_client_
+        || worker_client_->get_host() != host
+        || worker_client_->get_port() != port
+        || worker_client_->get_code() != code
+        || worker_client_->get_use_https() != use_https
+        || worker_client_->get_insecure() != insecure
+        || worker_client_->get_client_id() != cid) {
+        worker_client_ = std::make_unique<HttpClient>(host, port, code, use_https, insecure, cid);
+    }
+    worker_client_->set_low_speed_options(low_speed_limit_, low_speed_time_);
+    return worker_client_.get();
+}
+
 bool FileUploadManager::process_single_task(const FileUploadTask& task) {
     if (cancel_current_flag_.load() || stop_flag_.load()) {
         return false;
     }
-    std::unique_ptr<HttpClient> client;
-    if (!task.host.empty()) {
-        client = std::make_unique<HttpClient>(
-            task.host,
-            task.port,
-            task.pairing_code,
-            task.use_https,
-            task.insecure,
-            task.client_id
-        );
-    } else {
-        std::lock_guard<std::mutex> lock(client_mutex_);
-        if (client_) {
-            client = std::make_unique<HttpClient>(
-                client_->get_host(),
-                client_->get_port(),
-                client_->get_code(),
-                client_->get_use_https(),
-                client_->get_insecure(),
-                client_->get_client_id()
-            );
-        }
-    }
+    HttpClient* client = resolve_worker_client(task);
     if (!client) {
-        report_failure(task.file_name, "No active connection to phone");
+        report_failure(task, task.file_name, "No active connection to phone");
         return false;
     }
-    client->set_low_speed_options(low_speed_limit_, low_speed_time_);
 
     QFileInfo fi(QString::fromStdString(task.local_path));
     if (!fi.exists()) {
@@ -173,7 +186,7 @@ bool FileUploadManager::process_single_task(const FileUploadTask& task) {
         return false;
     }
 
-    if (!task.batch_id.empty() && !task.batch_files.empty()) {
+    if (!task.batch_id.empty() && task.batch_files && !task.batch_files->empty()) {
         bool needs_offer = false;
         {
             std::lock_guard<std::mutex> lock(queue_mutex_);
@@ -183,15 +196,10 @@ bool FileUploadManager::process_single_task(const FileUploadTask& task) {
             std::string offer_body = "{\"batchId\":\"" + JsonValue::escape_string(task.batch_id) + "\",";
             int64_t total_size = task.batch_total_size > 0 ? task.batch_total_size : file_size;
             offer_body += "\"totalSize\":" + std::to_string(total_size) + ",\"files\":[";
-            if (!task.batch_files.empty()) {
-                for (size_t i = 0; i < task.batch_files.size(); ++i) {
-                    if (i > 0) offer_body += ",";
-                    offer_body += "{\"name\":\"" + JsonValue::escape_string(task.batch_files[i].name) + "\",";
-                    offer_body += "\"size\":" + std::to_string(task.batch_files[i].size) + "}";
-                }
-            } else {
-                offer_body += "{\"name\":\"" + JsonValue::escape_string(task.file_name) + "\",";
-                offer_body += "\"size\":" + std::to_string(file_size) + "}";
+            for (size_t i = 0; i < task.batch_files->size(); ++i) {
+                if (i > 0) offer_body += ",";
+                offer_body += "{\"name\":\"" + JsonValue::escape_string((*task.batch_files)[i].name) + "\",";
+                offer_body += "\"size\":" + std::to_string((*task.batch_files)[i].size) + "}";
             }
             offer_body += "]}";
 
@@ -239,6 +247,10 @@ bool FileUploadManager::process_single_task(const FileUploadTask& task) {
                             return false;
                         }
 
+                        HttpClient* live_poll_client = resolve_worker_client(task);
+                        if (live_poll_client) {
+                            client = live_poll_client;
+                        }
                         HttpResponse poll_resp = client->get_json("/files/offer/" + task.batch_id, 10L);
                         if (poll_resp.status_code == 200) {
                             JsonValue poll_j = JsonValue::parse(poll_resp.body);
@@ -291,6 +303,10 @@ bool FileUploadManager::process_single_task(const FileUploadTask& task) {
     bool upload_success = false;
 
     while (!stop_flag_.load() && !cancel_current_flag_.load() && retry_count < max_retries) {
+        HttpClient* live_client = resolve_worker_client(task);
+        if (live_client) {
+            client = live_client;
+        }
         int http_code = 0;
         int retry_after = 0;
         std::string resp_body;
@@ -345,7 +361,7 @@ bool FileUploadManager::process_single_task(const FileUploadTask& task) {
 
         if (http_code == 401) {
             cancel_all();
-            report_failure(task.file_name, "Pairing error (HTTP 401)");
+            report_batch_failure(task, "Pairing error (HTTP 401)");
             return false;
         }
 
@@ -361,13 +377,13 @@ bool FileUploadManager::process_single_task(const FileUploadTask& task) {
                     reason = "Unsupported Android version";
                 }
             }
-            report_failure(task.file_name, reason);
+            report_batch_failure(task, reason);
             return false;
         }
 
         if (http_code == 507) {
             cancel_all();
-            report_failure(task.file_name, "Phone storage full");
+            report_batch_failure(task, "Phone storage full");
             return false;
         }
 
@@ -386,7 +402,7 @@ bool FileUploadManager::process_single_task(const FileUploadTask& task) {
                     reason += " (" + j.get_string("detail") + ")";
                 }
             }
-            report_failure(task.file_name, reason);
+            report_batch_failure(task, reason);
             return false;
         }
 
@@ -426,7 +442,7 @@ bool FileUploadManager::process_single_task(const FileUploadTask& task) {
             bool status_complete = false;
             if (client->get_upload_status(task.upload_id, status_offset, status_size, status_code, status_retry, status_complete)) {
                 if (status_code == 200) {
-                    if (status_complete || (status_size > 0 && status_offset == status_size) || (status_offset == file_size && (file_size > 0 || status_size == 0))) {
+                    if (status_complete || (file_size > 0 && status_offset == file_size)) {
                         upload_success = true;
                         break;
                     }
@@ -553,6 +569,22 @@ void FileUploadManager::report_failure(const FileUploadTask& task, const std::st
         detailed_cb(task.batch_id, task.upload_id, file_name, reason);
     }
     finalize_batch_if_done(task);
+}
+
+void FileUploadManager::report_batch_failure(const FileUploadTask& task, const std::string& reason) {
+    FailureCallback cb;
+    DetailedFailureCallback detailed_cb;
+    {
+        std::lock_guard<std::mutex> lock(callback_mutex_);
+        cb = failure_cb_;
+        detailed_cb = detailed_failure_cb_;
+    }
+    if (cb) {
+        cb(task.file_name, reason);
+    }
+    if (detailed_cb) {
+        detailed_cb(task.batch_id, std::string(), task.file_name, reason);
+    }
 }
 
 void FileUploadManager::report_batch_cancelled(const std::string& batch_id) {

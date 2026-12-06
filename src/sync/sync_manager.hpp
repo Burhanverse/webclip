@@ -6,6 +6,7 @@
 #include <mutex>
 #include <atomic>
 #include <thread>
+#include <unordered_set>
 #include "../clipboard/clipboard.hpp"
 #include "../net/http_client.hpp"
 #include "../net/file_download_manager.hpp"
@@ -53,6 +54,7 @@ private:
 
     std::atomic<bool> stop_flag_{false};
     std::unique_ptr<std::thread> sse_thread_;
+    std::unordered_set<std::string> accepted_offer_batches_;
 
     void handle_sse_event(const SseEvent& event);
     static std::string truncate_preview(const std::string& text, size_t max_len = 60);

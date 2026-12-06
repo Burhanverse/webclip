@@ -171,6 +171,23 @@ int main(int argc, char* argv[]) {
             qCritical() << "FAIL: transferId matching failed for duplicate filenames";
             return 1;
         }
+
+        model.addClipFile("active.bin", 500, QString(), "application/octet-stream", "phone", "batch-active", 1, 1, webclip::FileStatus::Transferring, "tok-active");
+        for (int i = 0; i < 110; ++i) {
+            model.addClip(QStringLiteral("text-%1").arg(i), "local");
+        }
+        bool activeStillPresent = false;
+        for (int i = 0; i < model.rowCount(); ++i) {
+            const webclip::ClipItem* it = model.getItem(i);
+            if (it && it->transferId == "tok-active") {
+                activeStillPresent = true;
+                break;
+            }
+        }
+        if (!activeStillPresent) {
+            qCritical() << "FAIL: active Transferring item was evicted on cap";
+            return 1;
+        }
     }
 
     qDebug() << "PASS: all persistence tests passed";

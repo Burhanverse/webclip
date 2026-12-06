@@ -5,11 +5,16 @@
 #include <QFileInfo>
 #include <QSettings>
 #include <csignal>
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+#endif
 #include <thread>
 #include <atomic>
 #include <functional>
@@ -24,6 +29,20 @@
 #include "net/file_upload_manager.hpp"
 #include "net/http_client.hpp"
 #include "util/json.hpp"
+#include "gui/models/clipboard_history_model.hpp"
+
+#if defined(_WIN32)
+struct WinsockInit {
+    WinsockInit() {
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+    }
+    ~WinsockInit() {
+        WSACleanup();
+    }
+};
+static WinsockInit s_winsock_init;
+#endif
 
 class FakeHttpServer {
 public:
@@ -52,13 +71,21 @@ public:
     }
 
     bool start_server() {
+#if defined(_WIN32)
+        SOCKET s = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (s == INVALID_SOCKET) {
+            return false;
+        }
+        server_fd_ = static_cast<int>(s);
+#else
         server_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
         if (server_fd_ < 0) {
             return false;
         }
+#endif
 
         int opt = 1;
-        ::setsockopt(server_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        ::setsockopt(server_fd_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
 
         struct sockaddr_in addr{};
         addr.sin_family = AF_INET;
@@ -66,21 +93,33 @@ public:
         addr.sin_port = 0;
 
         if (::bind(server_fd_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
+#if defined(_WIN32)
+            ::closesocket(server_fd_);
+#else
             ::close(server_fd_);
+#endif
             server_fd_ = -1;
             return false;
         }
 
         socklen_t len = sizeof(addr);
         if (::getsockname(server_fd_, reinterpret_cast<struct sockaddr*>(&addr), &len) < 0) {
+#if defined(_WIN32)
+            ::closesocket(server_fd_);
+#else
             ::close(server_fd_);
+#endif
             server_fd_ = -1;
             return false;
         }
         port_ = ntohs(addr.sin_port);
 
         if (::listen(server_fd_, 16) < 0) {
+#if defined(_WIN32)
+            ::closesocket(server_fd_);
+#else
             ::close(server_fd_);
+#endif
             server_fd_ = -1;
             return false;
         }
@@ -90,7 +129,7 @@ public:
             while (running_.load()) {
                 struct sockaddr_in client_addr{};
                 socklen_t client_len = sizeof(client_addr);
-                int client_fd = ::accept(server_fd_, reinterpret_cast<struct sockaddr*>(&client_addr), &client_len);
+                int client_fd = static_cast<int>(::accept(server_fd_, reinterpret_cast<struct sockaddr*>(&client_addr), &client_len));
                 if (client_fd < 0) {
                     if (!running_.load()) {
                         break;
@@ -110,8 +149,13 @@ public:
             return;
         }
         if (server_fd_ >= 0) {
+#if defined(_WIN32)
+            ::shutdown(server_fd_, SD_BOTH);
+            ::closesocket(server_fd_);
+#else
             ::shutdown(server_fd_, SHUT_RDWR);
             ::close(server_fd_);
+#endif
             server_fd_ = -1;
         }
         if (accept_thread_.joinable()) {
@@ -130,12 +174,16 @@ public:
         }
         resp += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
         resp += body;
-#if defined(MSG_NOSIGNAL)
+#if defined(_WIN32)
+        ::send(fd, resp.data(), static_cast<int>(resp.size()), 0);
+        ::closesocket(fd);
+#elif defined(MSG_NOSIGNAL)
         ::send(fd, resp.data(), resp.size(), MSG_NOSIGNAL);
+        ::close(fd);
 #else
         ::send(fd, resp.data(), resp.size(), 0);
-#endif
         ::close(fd);
+#endif
     }
 
 private:
@@ -284,6 +332,10 @@ private slots:
     void testSanitizeFileNameEmojiSurrogateSafe();
     void testContentRangeMismatchAborts206();
     void testPartialBatchCompletionEmitsPerFileCallback();
+    void testJsonMaxDepthGuard();
+    void testZeroByteUploadRetryNotFalseComplete();
+    void testDeleteBatchRequest();
+    void testFormattedSizeGB();
 };
 
 void TestFileTransfer::initTestCase() {
@@ -2132,7 +2184,8 @@ void TestFileTransfer::testUploadOfferPendingThenAcceptedProceedsToUpload() {
     task.host = "127.0.0.1";
     task.port = server.port();
     task.pairing_code = "1234";
-    task.batch_files = {{task.file_name, task.local_path, task.file_size}};
+    task.batch_files = std::make_shared<std::vector<webclip::FileUploadResult>>(
+        std::vector<webclip::FileUploadResult>{{task.file_name, task.local_path, task.file_size, task.upload_id}});
     task.batch_total_size = task.file_size;
 
     mgr.enqueue_task(task);
@@ -2181,7 +2234,8 @@ void TestFileTransfer::testUploadOffer409NotificationsDisabledFailsImmediately()
     task.host = "127.0.0.1";
     task.port = server.port();
     task.pairing_code = "1234";
-    task.batch_files = {{task.file_name, task.local_path, task.file_size}};
+    task.batch_files = std::make_shared<std::vector<webclip::FileUploadResult>>(
+        std::vector<webclip::FileUploadResult>{{task.file_name, task.local_path, task.file_size, task.upload_id}});
     task.batch_total_size = task.file_size;
 
     mgr.enqueue_task(task);
@@ -2230,7 +2284,8 @@ void TestFileTransfer::testUploadOfferDeclinedAborts() {
     task.host = "127.0.0.1";
     task.port = server.port();
     task.pairing_code = "1234";
-    task.batch_files = {{task.file_name, task.local_path, task.file_size}};
+    task.batch_files = std::make_shared<std::vector<webclip::FileUploadResult>>(
+        std::vector<webclip::FileUploadResult>{{task.file_name, task.local_path, task.file_size, task.upload_id}});
     task.batch_total_size = task.file_size;
 
     mgr.enqueue_task(task);
@@ -2283,7 +2338,8 @@ void TestFileTransfer::testUploadOfferTimeoutAborts() {
     task.host = "127.0.0.1";
     task.port = server.port();
     task.pairing_code = "1234";
-    task.batch_files = {{task.file_name, task.local_path, task.file_size}};
+    task.batch_files = std::make_shared<std::vector<webclip::FileUploadResult>>(
+        std::vector<webclip::FileUploadResult>{{task.file_name, task.local_path, task.file_size, task.upload_id}});
     task.batch_total_size = task.file_size;
 
     mgr.enqueue_task(task);
@@ -2336,7 +2392,8 @@ void TestFileTransfer::testUploadOfferPolledDeclinedAborts() {
     task.host = "127.0.0.1";
     task.port = server.port();
     task.pairing_code = "1234";
-    task.batch_files = {{task.file_name, task.local_path, task.file_size}};
+    task.batch_files = std::make_shared<std::vector<webclip::FileUploadResult>>(
+        std::vector<webclip::FileUploadResult>{{task.file_name, task.local_path, task.file_size, task.upload_id}});
     task.batch_total_size = task.file_size;
 
     mgr.enqueue_task(task);
@@ -2873,6 +2930,88 @@ void TestFileTransfer::testPartialBatchCompletionEmitsPerFileCallback() {
     QCOMPARE(fileCompletedCount.load(), 1);
     QCOMPARE(batchDoneCount.load(), 1);
     settings.remove("downloadDirectory");
+}
+
+void TestFileTransfer::testJsonMaxDepthGuard() {
+    std::string deep(150, '[');
+    deep += "1";
+    deep.append(150, ']');
+    webclip::JsonValue parsed = webclip::JsonValue::parse(deep);
+    QVERIFY(parsed.type == webclip::JsonValue::Type::Array || parsed.type == webclip::JsonValue::Type::Null);
+}
+
+void TestFileTransfer::testZeroByteUploadRetryNotFalseComplete() {
+    std::atomic<int> postCount{0};
+    FakeHttpServer server;
+    QVERIFY(server.start_with_body([&postCount](int fd, const std::string& method, const std::string& path, const auto&, const std::string&) {
+        if (method == "POST" && path == "/files/upload") {
+            int n = postCount.fetch_add(1);
+            if (n == 0) {
+                FakeHttpServer::send_response(fd, 503, "Service Unavailable", {{"Retry-After", "0"}}, "{}");
+            } else {
+                FakeHttpServer::send_response(fd, 200, "OK", {{"Content-Type", "application/json"}}, "{\"ok\":true,\"status\":\"complete\"}");
+            }
+            return;
+        }
+        if (method == "GET" && path == "/files/upload/up_zero_retry") {
+            FakeHttpServer::send_response(fd, 200, "OK", {{"Content-Type", "application/json"}}, "{\"offset\":0,\"size\":0}");
+            return;
+        }
+        FakeHttpServer::send_response(fd, 404, "Not Found", {}, "{}");
+    }));
+
+    QTemporaryFile tempFile;
+    QVERIFY(tempFile.open());
+    const QString filePath = tempFile.fileName();
+
+    webclip::FileUploadManager mgr;
+    std::atomic<bool> completed{false};
+    mgr.set_completion_callback([&completed](const std::string&, const std::vector<webclip::FileUploadResult>&) {
+        completed.store(true);
+    });
+
+    webclip::FileUploadTask task;
+    task.upload_id = "up_zero_retry";
+    task.local_path = filePath.toStdString();
+    task.file_name = "zero.bin";
+    task.file_size = 0;
+    task.batch_id = "b_zero_retry";
+    task.index = 1;
+    task.total = 1;
+    task.host = "127.0.0.1";
+    task.port = server.port();
+    task.pairing_code = "1234";
+
+    mgr.enqueue_task(task);
+    for (int i = 0; i < 40 && !completed.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    QVERIFY(completed.load());
+    QCOMPARE(postCount.load(), 2);
+}
+
+void TestFileTransfer::testDeleteBatchRequest() {
+    std::string seenMethod;
+    std::string seenPath;
+    FakeHttpServer server;
+    QVERIFY(server.start([&](int fd, const std::string& method, const std::string& path, const auto&) {
+        seenMethod = method;
+        seenPath = path;
+        FakeHttpServer::send_response(fd, 200, "OK", {{"Content-Type", "application/json"}}, "{\"ok\":true}");
+    }));
+
+    webclip::HttpClient client("127.0.0.1", server.port(), "1234", false, true, "cid-1");
+    webclip::HttpResponse resp = client.delete_request("/files/batch/batch-99", 5L);
+    QCOMPARE(resp.status_code, 200);
+    QCOMPARE(QString::fromStdString(seenMethod), QStringLiteral("DELETE"));
+    QCOMPARE(QString::fromStdString(seenPath), QStringLiteral("/files/batch/batch-99"));
+}
+
+void TestFileTransfer::testFormattedSizeGB() {
+    webclip::ClipItem item;
+    item.type = webclip::ClipType::File;
+    item.fileSize = 2LL * 1024LL * 1024LL * 1024LL;
+    QCOMPARE(item.formattedSize(), QStringLiteral("2.00 GB"));
 }
 
 QTEST_MAIN(TestFileTransfer)

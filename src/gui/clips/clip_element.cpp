@@ -4,6 +4,7 @@
 #include <QImageReader>
 #include <QLinearGradient>
 #include <QMetaObject>
+#include <QDateTime>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPointer>
@@ -50,9 +51,11 @@ QString actionIconName(ClipElement::Zone zone) {
         case ClipElement::Zone::BtnSend: return QStringLiteral("send");
         case ClipElement::Zone::BtnDelete: return QStringLiteral("delete");
         case ClipElement::Zone::BtnOpen: return QStringLiteral("attach_file");
-        case ClipElement::Zone::BtnFolder: return QStringLiteral("download");
+        case ClipElement::Zone::BtnFolder: return QStringLiteral("folder");
         case ClipElement::Zone::BtnAccept: return QStringLiteral("check");
         case ClipElement::Zone::BtnDecline: return QStringLiteral("close");
+        case ClipElement::Zone::BtnCancel: return QStringLiteral("close");
+        case ClipElement::Zone::BtnRetry: return QStringLiteral("sync");
         default: return QString();
     }
 }
@@ -146,6 +149,7 @@ void ClipElement::refreshContent() {
         batchIndex_ = 1;
         batchTotal_ = 1;
         bytesTransferred_ = 0;
+        transferStartMs_ = 0;
         headText_.clear();
         height_ = 0;
         bubbleRect_ = QRectF();
@@ -166,6 +170,7 @@ void ClipElement::refreshContent() {
     batchIndex_ = item->batchIndex;
     batchTotal_ = item->batchTotal;
     bytesTransferred_ = item->bytesTransferred;
+    transferStartMs_ = item->transferStartMs;
     fromPhone_ = (item->source == QLatin1String("phone"));
     headText_ = item->text;
     timeString_ = item->formattedTime();
@@ -392,10 +397,17 @@ void ClipElement::updateButtonsVisibility() {
         if (fileStatus_ == FileStatus::Pending) {
             buttons_.push_back({Zone::BtnAccept, QRectF(), true});
             buttons_.push_back({Zone::BtnDecline, QRectF(), true});
+        } else if (fileStatus_ == FileStatus::Transferring) {
+            buttons_.push_back({Zone::BtnCancel, QRectF(), true});
         } else if (fileStatus_ == FileStatus::Completed) {
             if (!localFilePath_.isEmpty()) {
                 buttons_.push_back({Zone::BtnOpen, QRectF(), true});
                 buttons_.push_back({Zone::BtnFolder, QRectF(), true});
+            }
+            buttons_.push_back({Zone::BtnDelete, QRectF(), true});
+        } else if (fileStatus_ == FileStatus::Failed || fileStatus_ == FileStatus::Cancelled) {
+            if (!fromPhone_ && !localFilePath_.isEmpty()) {
+                buttons_.push_back({Zone::BtnRetry, QRectF(), true});
             }
             buttons_.push_back({Zone::BtnDelete, QRectF(), true});
         } else {
@@ -490,16 +502,37 @@ void ClipElement::paint(const PaintContext& context) const {
 
         const QString sizeStr = formatBytes(fileSize_);
         QString statusStr;
+        auto* i18n = I18n::instance();
         if (fileStatus_ == FileStatus::Pending) {
-            statusStr = QStringLiteral("Pending • %1").arg(sizeStr);
+            statusStr = QStringLiteral("%1 • %2").arg(i18n->tr(QStringLiteral("chat.status_pending"))).arg(sizeStr);
         } else if (fileStatus_ == FileStatus::Transferring) {
-            statusStr = QStringLiteral("Transferring • %1 / %2").arg(formatBytes(bytesTransferred_)).arg(sizeStr);
+            statusStr = QStringLiteral("%1 • %2 / %3")
+                .arg(i18n->tr(QStringLiteral("chat.status_transferring")))
+                .arg(formatBytes(bytesTransferred_))
+                .arg(sizeStr);
+            if (transferStartMs_ > 0 && bytesTransferred_ > 0) {
+                qint64 elapsedMs = QDateTime::currentMSecsSinceEpoch() - transferStartMs_;
+                if (elapsedMs >= 500) {
+                    double bytesPerSec = (static_cast<double>(bytesTransferred_) * 1000.0) / static_cast<double>(elapsedMs);
+                    QString speedStr = bytesPerSec >= 1024.0 * 1024.0
+                        ? QStringLiteral("%1 MB/s").arg(bytesPerSec / (1024.0 * 1024.0), 0, 'f', 1)
+                        : QStringLiteral("%1 KB/s").arg(bytesPerSec / 1024.0, 0, 'f', 0);
+                    statusStr += QStringLiteral(" • %1").arg(speedStr);
+                    if (fileSize_ > bytesTransferred_ && bytesPerSec > 1.0) {
+                        qint64 etaSec = static_cast<qint64>((fileSize_ - bytesTransferred_) / bytesPerSec);
+                        QString etaStr = etaSec >= 60
+                            ? QStringLiteral("~%1m%2s").arg(etaSec / 60).arg(etaSec % 60)
+                            : QStringLiteral("~%1s").arg(etaSec);
+                        statusStr += QStringLiteral(" (%1)").arg(etaStr);
+                    }
+                }
+            }
         } else if (fileStatus_ == FileStatus::Completed) {
             statusStr = sizeStr;
         } else if (fileStatus_ == FileStatus::Failed) {
-            statusStr = QStringLiteral("Failed • %1").arg(sizeStr);
+            statusStr = QStringLiteral("%1 • %2").arg(i18n->tr(QStringLiteral("chat.status_failed"))).arg(sizeStr);
         } else if (fileStatus_ == FileStatus::Cancelled) {
-            statusStr = QStringLiteral("Cancelled • %1").arg(sizeStr);
+            statusStr = QStringLiteral("%1 • %2").arg(i18n->tr(QStringLiteral("chat.status_cancelled"))).arg(sizeStr);
         }
         if (batchTotal_ > 1) {
             statusStr = QStringLiteral("(%1/%2) %3").arg(batchIndex_).arg(batchTotal_).arg(statusStr);
@@ -738,6 +771,23 @@ void ClipElement::releaseImage() {
     if (imageState_ == ImageReady) {
         imageScaled_ = QPixmap();
         imageState_ = ImageEmpty;
+    }
+}
+
+QString ClipElement::tooltipForZone(Zone zone) {
+    auto* i18n = I18n::instance();
+    switch (zone) {
+        case Zone::BtnCopy: return i18n->tr(QStringLiteral("chat.action_copy"));
+        case Zone::BtnSend: return i18n->tr(QStringLiteral("chat.action_send"));
+        case Zone::BtnDelete: return i18n->tr(QStringLiteral("chat.action_delete"));
+        case Zone::BtnDownload: return i18n->tr(QStringLiteral("chat.attach_image_tooltip"));
+        case Zone::BtnOpen: return i18n->tr(QStringLiteral("chat.action_open_file"));
+        case Zone::BtnFolder: return i18n->tr(QStringLiteral("chat.action_open_folder"));
+        case Zone::BtnAccept: return i18n->tr(QStringLiteral("chat.action_accept"));
+        case Zone::BtnDecline: return i18n->tr(QStringLiteral("chat.action_decline"));
+        case Zone::BtnCancel: return i18n->tr(QStringLiteral("chat.action_cancel"));
+        case Zone::BtnRetry: return i18n->tr(QStringLiteral("chat.action_retry"));
+        default: return QString();
     }
 }
 

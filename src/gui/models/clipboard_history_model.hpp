@@ -3,6 +3,7 @@
 #include <QAbstractListModel>
 #include <QDateTime>
 #include <QList>
+#include <QTimer>
 
 namespace webclip {
 
@@ -44,6 +45,7 @@ struct ClipItem {
     int batchTotal = 1;
     FileStatus fileStatus = FileStatus::Completed;
     qint64 bytesTransferred = 0;
+    qint64 transferStartMs = 0;
 
     qint64 charCount() const {
         if (type == ClipType::File) return fileSize;
@@ -59,7 +61,8 @@ struct ClipItem {
         if (type == ClipType::File) {
             if (fileSize < 1024) return QString::number(fileSize) + " B";
             if (fileSize < 1024 * 1024) return QString::number(fileSize / 1024.0, 'f', 1) + " KB";
-            return QString::number(fileSize / (1024.0 * 1024.0), 'f', 1) + " MB";
+            if (fileSize < 1024LL * 1024 * 1024) return QString::number(fileSize / (1024.0 * 1024.0), 'f', 1) + " MB";
+            return QString::number(fileSize / (1024.0 * 1024.0 * 1024.0), 'f', 2) + " GB";
         }
         if (!isImage) return QString::number(charCount()) + " chars";
         if (imageSize < 1024) return QString::number(imageSize) + " B";
@@ -111,10 +114,12 @@ public:
         BatchTotalRole,
         FileStatusRole,
         BytesTransferredRole,
-        TransferIdRole
+        TransferIdRole,
+        TransferStartMsRole
     };
 
     explicit ClipboardHistoryModel(QObject* parent = nullptr);
+    ~ClipboardHistoryModel() override;
 
     int rowCount(const QModelIndex& parent = QModelIndex()) const override;
     QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override;
@@ -153,9 +158,12 @@ signals:
 private:
     QString fullTextAt(int index) const;
     void removeSpillFileLocked(const QString& clipId) const;
+    void scheduleSaveHistory();
+    void evictOldestIfFull();
 
     QList<ClipItem> items_;
     QString customPersistencePath_;
+    QTimer* saveTimer_ = nullptr;
 };
 
 }

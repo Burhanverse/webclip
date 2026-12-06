@@ -338,25 +338,37 @@ HttpClient::~HttpClient() {
 }
 
 void HttpClient::reset_connections() {
-    std::lock_guard<std::mutex> guard(post_mutex_);
-    if (post_curl_) {
-        curl_easy_cleanup(static_cast<CURL*>(post_curl_));
-        post_curl_ = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(post_mutex_);
+        if (post_curl_) {
+            curl_easy_cleanup(static_cast<CURL*>(post_curl_));
+            post_curl_ = nullptr;
+        }
+        if (post_headers_) {
+            curl_slist_free_all(post_headers_);
+            post_headers_ = nullptr;
+        }
     }
-    if (post_headers_) {
-        curl_slist_free_all(post_headers_);
-        post_headers_ = nullptr;
+    {
+        std::lock_guard<std::mutex> tguard(transfer_mutex_);
+        if (transfer_curl_) {
+            curl_easy_cleanup(static_cast<CURL*>(transfer_curl_));
+            transfer_curl_ = nullptr;
+        }
     }
 }
 
 void HttpClient::update_endpoint(const std::string& host, int port, const std::string& code, bool use_https, bool insecure) {
-    std::lock_guard<std::mutex> guard(post_mutex_);
-    host_ = host;
-    port_ = port;
-    code_ = code;
-    use_https_ = use_https;
-    insecure_ = insecure;
-    post_url_ = build_url("/clipboard");
+    {
+        std::lock_guard<std::mutex> guard(post_mutex_);
+        host_ = host;
+        port_ = port;
+        code_ = code;
+        use_https_ = use_https;
+        insecure_ = insecure;
+        post_url_ = build_url("/clipboard");
+    }
+    reset_connections();
 }
 
 void HttpClient::set_low_speed_options(long limit_bytes_per_sec, long time_seconds) {
@@ -411,6 +423,53 @@ HttpResponse HttpClient::get_state() {
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPIDLE, 60L);
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPINTVL, 30L);
+
+    if (insecure_ || use_https_) {
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, insecure_ ? 0L : 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, insecure_ ? 0L : 2L);
+        if (insecure_) {
+            curl_easy_setopt(curl, CURLOPT_SSL_CIPHER_LIST, "DEFAULT@SECLEVEL=0");
+        }
+    }
+
+    CURLcode res = curl_easy_perform(curl);
+    if (res != CURLE_OK) {
+        resp.error = curl_easy_strerror(res);
+    } else {
+        long http_code = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+        resp.status_code = static_cast<int>(http_code);
+    }
+
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    return resp;
+}
+
+HttpResponse HttpClient::delete_request(const std::string& path, long timeout_s) {
+    HttpResponse resp;
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        resp.error = "Failed to initialize CURL";
+        return resp;
+    }
+
+    std::string url = build_url(path);
+    struct curl_slist* headers = nullptr;
+    headers = curl_slist_append(headers, ("X-Pairing-Code: " + code_).c_str());
+    if (!client_id_.empty()) {
+        headers = curl_slist_append(headers, ("X-Client-Id: " + client_id_).c_str());
+    }
+
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, CLIENT_USER_AGENT.c_str());
+    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE");
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_string_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_s);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 
     if (insecure_ || use_https_) {
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, insecure_ ? 0L : 1L);
@@ -871,11 +930,16 @@ bool HttpClient::download_file(
     }
     std::setvbuf(file, nullptr, _IOFBF, 512 * 1024);
 
-    CURL* curl = curl_easy_init();
+    std::lock_guard<std::mutex> tguard(transfer_mutex_);
+    if (!transfer_curl_) {
+        transfer_curl_ = curl_easy_init();
+    }
+    CURL* curl = static_cast<CURL*>(transfer_curl_);
     if (!curl) {
         std::fclose(file);
         return false;
     }
+    curl_easy_reset(curl);
 
     std::string url;
     if (path.rfind("http://", 0) == 0 || path.rfind("https://", 0) == 0) {
@@ -938,7 +1002,6 @@ bool HttpClient::download_file(
     out_retry_after = ctx.retry_after;
 
     curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
     std::fflush(file);
     std::fclose(file);
 
@@ -1019,11 +1082,16 @@ bool HttpClient::upload_file(
         return false;
     }
 
-    CURL* curl = curl_easy_init();
+    std::lock_guard<std::mutex> tguard(transfer_mutex_);
+    if (!transfer_curl_) {
+        transfer_curl_ = curl_easy_init();
+    }
+    CURL* curl = static_cast<CURL*>(transfer_curl_);
     if (!curl) {
         std::fclose(file);
         return false;
     }
+    curl_easy_reset(curl);
 
     std::string url;
     if (path.rfind("http://", 0) == 0 || path.rfind("https://", 0) == 0) {
@@ -1105,7 +1173,6 @@ bool HttpClient::upload_file(
     out_retry_after = hdr_ctx.retry_after;
 
     curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
     std::fclose(file);
 
     if (cancel_flag.load() || res == CURLE_ABORTED_BY_CALLBACK) {

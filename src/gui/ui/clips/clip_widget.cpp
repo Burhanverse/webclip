@@ -14,6 +14,7 @@
 #include <QtGui/QDesktopServices>
 #include <QtWidgets/QMessageBox>
 #include <QtWidgets/QPushButton>
+#include <QtWidgets/QToolTip>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QKeyEvent>
 #include <QtGui/QMouseEvent>
@@ -479,6 +480,12 @@ void ClipWidget::updateHover(const QPointF& itemPos) {
         if (hoveredElementIndex_ >= 0 && hoveredElementIndex_ < static_cast<int>(elements_.size())) {
             elements_[hoveredElementIndex_]->setHover(hoveredZone_);
         }
+        QString tip = webclip::ClipElement::tooltipForZone(hoveredZone_);
+        if (!tip.isEmpty()) {
+            QToolTip::showText(QCursor::pos(), tip, this);
+        } else {
+            QToolTip::hideText();
+        }
         update();
     }
 }
@@ -559,6 +566,18 @@ void ClipWidget::activateZone(const HitContext& at) {
     case webclip::ClipElement::Zone::BtnDecline: {
         if (controller_) {
             controller_->declineFileOffer(el->batchId());
+        }
+        break;
+    }
+    case webclip::ClipElement::Zone::BtnCancel: {
+        if (controller_) {
+            controller_->cancelTransfers();
+        }
+        break;
+    }
+    case webclip::ClipElement::Zone::BtnRetry: {
+        if (controller_) {
+            controller_->retryFileUpload(el->clipId());
         }
         break;
     }

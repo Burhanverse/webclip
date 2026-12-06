@@ -158,22 +158,25 @@ public:
     static JsonValue parse(const std::string& str) {
         size_t idx = 0;
         skip_ws(str, idx);
-        return parse_value(str, idx);
+        return parse_value(str, idx, 0);
     }
 
 private:
+    static constexpr int kMaxDepth = 64;
+
     static void skip_ws(const std::string& s, size_t& idx) {
         while (idx < s.size() && (s[idx] == ' ' || s[idx] == '\t' || s[idx] == '\r' || s[idx] == '\n')) {
             idx++;
         }
     }
 
-    static JsonValue parse_value(const std::string& s, size_t& idx) {
+    static JsonValue parse_value(const std::string& s, size_t& idx, int depth) {
+        if (depth > kMaxDepth) return JsonValue();
         skip_ws(s, idx);
         if (idx >= s.size()) return JsonValue();
 
-        if (s[idx] == '{') return parse_object(s, idx);
-        if (s[idx] == '[') return parse_array(s, idx);
+        if (s[idx] == '{') return parse_object(s, idx, depth + 1);
+        if (s[idx] == '[') return parse_array(s, idx, depth + 1);
         if (s[idx] == '"') return parse_string_val(s, idx);
         if (s[idx] == 't' || s[idx] == 'f') return parse_bool(s, idx);
         if (s[idx] == 'n') return parse_null(s, idx);
@@ -182,7 +185,7 @@ private:
         return JsonValue();
     }
 
-    static JsonValue parse_object(const std::string& s, size_t& idx) {
+    static JsonValue parse_object(const std::string& s, size_t& idx, int depth) {
         idx++;
         JsonValue val = JsonValue::object();
         skip_ws(s, idx);
@@ -199,7 +202,7 @@ private:
             if (idx >= s.size() || s[idx] != ':') break;
             idx++;
             skip_ws(s, idx);
-            JsonValue child = parse_value(s, idx);
+            JsonValue child = parse_value(s, idx, depth);
             val.obj_val[key] = std::move(child);
 
             skip_ws(s, idx);
@@ -215,7 +218,7 @@ private:
         return val;
     }
 
-    static JsonValue parse_array(const std::string& s, size_t& idx) {
+    static JsonValue parse_array(const std::string& s, size_t& idx, int depth) {
         idx++;
         JsonValue val = JsonValue::array();
         skip_ws(s, idx);
@@ -226,7 +229,7 @@ private:
 
         while (idx < s.size()) {
             skip_ws(s, idx);
-            JsonValue child = parse_value(s, idx);
+            JsonValue child = parse_value(s, idx, depth);
             val.arr_val.push_back(std::move(child));
 
             skip_ws(s, idx);

@@ -37,7 +37,7 @@ struct FileUploadTask {
     bool use_https = false;
     bool insecure = false;
     std::string pairing_code;
-    std::vector<FileUploadResult> batch_files;
+    std::shared_ptr<const std::vector<FileUploadResult>> batch_files;
     int64_t batch_total_size = 0;
 };
 
@@ -80,12 +80,15 @@ private:
     void report_progress(const FileUploadTask& task, int64_t uploaded, int64_t total);
     void report_failure(const std::string& file_name, const std::string& reason);
     void report_failure(const FileUploadTask& task, const std::string& file_name, const std::string& reason);
+    void report_batch_failure(const FileUploadTask& task, const std::string& reason);
     void report_batch_cancelled(const std::string& batch_id);
     void handle_file_completed(const FileUploadTask& task);
     void finalize_batch_if_done(const FileUploadTask& task);
+    HttpClient* resolve_worker_client(const FileUploadTask& task);
 
     std::shared_ptr<HttpClient> client_;
     std::mutex client_mutex_;
+    std::unique_ptr<HttpClient> worker_client_;
 
     std::queue<FileUploadTask> queue_;
     mutable std::mutex queue_mutex_;

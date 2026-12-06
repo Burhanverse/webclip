@@ -49,6 +49,8 @@ public:
         BtnFolder,
         BtnAccept,
         BtnDecline,
+        BtnCancel,
+        BtnRetry,
     };
 
     explicit ClipElement(IClipViewHost* owner);
@@ -78,6 +80,7 @@ public:
 
     void setExpanded(bool on);
     bool expanded() const { return expanded_; }
+    static QString tooltipForZone(Zone zone);
 
     QRectF bubbleRect() const { return bubbleRect_; }
 
@@ -151,6 +154,7 @@ private:
     int batchIndex_ = 1;
     int batchTotal_ = 1;
     qint64 bytesTransferred_ = 0;
+    qint64 transferStartMs_ = 0;
     QRectF fileAreaRect_;
     QRectF progressBarRect_;
     bool isImage_ = false;

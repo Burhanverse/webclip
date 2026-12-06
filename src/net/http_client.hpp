@@ -51,6 +51,7 @@ public:
 
     HttpResponse post_json(const std::string& path, const std::string& json_body, long timeout_s = 10L);
     HttpResponse get_json(const std::string& path, long timeout_s = 10L);
+    HttpResponse delete_request(const std::string& path, long timeout_s = 10L);
 
     bool download_file(
         const std::string& path,
@@ -116,6 +117,8 @@ private:
     std::mutex post_mutex_;
     void* post_curl_ = nullptr;
     struct curl_slist* post_headers_ = nullptr;
+    std::mutex transfer_mutex_;
+    void* transfer_curl_ = nullptr;
 
     std::string build_url(const std::string& path, const std::string& extra_query = "") const;
     HttpResponse post_json_body(std::string json_body, long timeout_s, long connect_timeout_s);

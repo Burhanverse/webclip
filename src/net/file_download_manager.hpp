@@ -84,9 +84,11 @@ private:
     void report_failure(const FileOfferTask& task, const std::string& file_name, const std::string& reason);
     void handle_file_completed(const FileOfferTask& task, const QString& clean_name);
     void finalize_batch_if_done(const FileOfferTask& task);
+    HttpClient* resolve_worker_client(const FileOfferTask& task);
 
     std::shared_ptr<HttpClient> client_;
     std::mutex client_mutex_;
+    std::unique_ptr<HttpClient> worker_client_;
 
     std::queue<FileOfferTask> queue_;
     mutable std::mutex queue_mutex_;
