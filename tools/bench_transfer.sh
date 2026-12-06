@@ -34,15 +34,29 @@ run_upload() {
     local url="${scheme}://${PHONE_HOST}:${port}/files/upload"
     local resp_file="$TMP_DIR/upload_resp_${port}.json"
 
-    curl -s -S $extra_flag "${PAIRING_HEADER[@]}" \
+    local offer_resp
+    offer_resp="$(curl -s -S $extra_flag "${PAIRING_HEADER[@]}" \
         -H "Content-Type: application/json" \
         -d "{\"batchId\":\"$batch_id\",\"totalFiles\":1,\"totalSize\":$FILE_SIZE_BYTES,\"files\":[{\"name\":\"bench_${FILE_SIZE_MB}MB_${port}.bin\",\"size\":$FILE_SIZE_BYTES}]}" \
-        "${scheme}://${PHONE_HOST}:${port}/files/offer" > /dev/null
+        "${scheme}://${PHONE_HOST}:${port}/files/offer")"
 
-    curl -s -S $extra_flag "${PAIRING_HEADER[@]}" \
-        -H "Content-Type: application/json" \
-        -d '{"accept":true}' \
-        "${scheme}://${PHONE_HOST}:${port}/files/offer/${batch_id}/respond" > /dev/null
+    if echo "$offer_resp" | grep -q '"state":"pending"'; then
+        echo "Waiting for offer approval on phone (tap Accept, or disable Ask before receiving files)..." >&2
+        local waited=0
+        while [[ "$waited" -lt 60 ]]; do
+            sleep 1
+            waited=$((waited + 1))
+            local poll_resp
+            poll_resp="$(curl -s -S $extra_flag "${PAIRING_HEADER[@]}" "${scheme}://${PHONE_HOST}:${port}/files/offer/${batch_id}" || true)"
+            if echo "$poll_resp" | grep -q '"state":"accepted"'; then
+                break
+            fi
+            if echo "$poll_resp" | grep -qE '"state":"(declined|expired)"'; then
+                echo "Offer rejected or expired on phone" >&2
+                return 1
+            fi
+        done
+    fi
 
     local curl_stats
     curl_stats="$(curl -s -S $extra_flag -w "%{http_code} %{time_total} %{speed_upload}" \

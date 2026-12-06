@@ -66,6 +66,7 @@ public:
     static QString resolve_unique_path(const QString& target_dir, const QString& sanitized_name);
     static bool check_storage_space(const QString& target_dir, int64_t needed_bytes, QString* error_msg = nullptr);
     static QString get_download_directory();
+    static bool is_potentially_executable_file(const QString& path);
     bool process_single_task(const FileOfferTask& task);
 
 private:

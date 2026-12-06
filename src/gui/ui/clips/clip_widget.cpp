@@ -8,9 +8,12 @@
 #include "../../controllers/webclip_controller.hpp"
 #include "../../clips/bubble_corners.hpp"
 #include "../../clips/clip_text_layout.hpp"
+#include "../../../net/file_download_manager.hpp"
 
 #include <QtGui/QClipboard>
 #include <QtGui/QDesktopServices>
+#include <QtWidgets/QMessageBox>
+#include <QtWidgets/QPushButton>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QKeyEvent>
 #include <QtGui/QMouseEvent>
@@ -519,7 +522,24 @@ void ClipWidget::activateZone(const HitContext& at) {
     case webclip::ClipElement::Zone::File: {
         const QString path = el->localFilePath();
         if (!path.isEmpty()) {
-            QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+            if (webclip::FileDownloadManager::is_potentially_executable_file(path)) {
+                QMessageBox box(this);
+                box.setIcon(QMessageBox::Warning);
+                box.setWindowTitle(webclip::I18n::instance()->tr(QStringLiteral("chat.executable_warning_title")));
+                box.setText(webclip::I18n::instance()->tr(QStringLiteral("chat.executable_warning_body")).arg(QFileInfo(path).fileName()));
+                QPushButton* openFolderBtn = box.addButton(webclip::I18n::instance()->tr(QStringLiteral("chat.executable_open_folder")), QMessageBox::AcceptRole);
+                QPushButton* openAnywayBtn = box.addButton(webclip::I18n::instance()->tr(QStringLiteral("chat.executable_open_anyway")), QMessageBox::DestructiveRole);
+                box.addButton(QMessageBox::Cancel);
+                box.setDefaultButton(openFolderBtn);
+                box.exec();
+                if (box.clickedButton() == openFolderBtn) {
+                    QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+                } else if (box.clickedButton() == openAnywayBtn) {
+                    QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+                }
+            } else {
+                QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+            }
         }
         break;
     }

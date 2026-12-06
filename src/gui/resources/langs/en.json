@@ -22,7 +22,11 @@
     "send_files_tooltip": "Send files to phone",
     "send_files_dialog_title": "Select Files to Send",
     "drop_files_title": "Drop files to send to phone",
-    "drop_files_subtitle": "Release to upload"
+    "drop_files_subtitle": "Release to upload",
+    "executable_warning_title": "Potentially Unsafe File",
+    "executable_warning_body": "\"%1\" is an executable or script file. Only open files from sources you trust.",
+    "executable_open_folder": "Open Folder",
+    "executable_open_anyway": "Open Anyway"
   },
   "settings": {
     "title": "Settings",

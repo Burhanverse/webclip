@@ -279,6 +279,7 @@ private slots:
     void testSseImageClipFetchFailureLeavesClipboardClean();
     void testClipboardTextWithImagePathPushesImageNotText();
     void testClipboardTextWithNonImageOrMissingFilePushesText();
+    void testIsPotentiallyExecutableFile();
 };
 
 void TestFileTransfer::initTestCase() {
@@ -2730,6 +2731,17 @@ void TestFileTransfer::testClipboardTextWithNonImageOrMissingFilePushesText() {
 
     QVERIFY(!imagePushed.load());
     QVERIFY(textPushed.load());
+}
+
+void TestFileTransfer::testIsPotentiallyExecutableFile() {
+    QVERIFY(webclip::FileDownloadManager::is_potentially_executable_file("/tmp/payload.exe"));
+    QVERIFY(webclip::FileDownloadManager::is_potentially_executable_file("/tmp/script.BAT"));
+    QVERIFY(webclip::FileDownloadManager::is_potentially_executable_file("/tmp/run.ps1"));
+    QVERIFY(webclip::FileDownloadManager::is_potentially_executable_file("/tmp/app.desktop"));
+    QVERIFY(webclip::FileDownloadManager::is_potentially_executable_file("/tmp/tool.sh"));
+    QVERIFY(!webclip::FileDownloadManager::is_potentially_executable_file("/tmp/photo.png"));
+    QVERIFY(!webclip::FileDownloadManager::is_potentially_executable_file("/tmp/report.pdf"));
+    QVERIFY(!webclip::FileDownloadManager::is_potentially_executable_file(""));
 }
 
 QTEST_MAIN(TestFileTransfer)

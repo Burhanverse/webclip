@@ -364,6 +364,9 @@ HttpResponse HttpClient::get_state() {
     std::string url = build_url("/state");
     struct curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, ("X-Pairing-Code: " + code_).c_str());
+    if (!client_id_.empty()) {
+        headers = curl_slist_append(headers, ("X-Client-Id: " + client_id_).c_str());
+    }
     headers = curl_slist_append(headers, "Accept: application/json");
     headers = curl_slist_append(headers, "Connection: keep-alive");
 
@@ -621,6 +624,9 @@ HttpResponse HttpClient::post_json(const std::string& path, const std::string& j
     struct curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, "Content-Type: application/json; charset=utf-8");
     headers = curl_slist_append(headers, ("X-Pairing-Code: " + code_).c_str());
+    if (!client_id_.empty()) {
+        headers = curl_slist_append(headers, ("X-Client-Id: " + client_id_).c_str());
+    }
     headers = curl_slist_append(headers, "Accept: application/json");
     headers = curl_slist_append(headers, "Expect:");
 
@@ -669,6 +675,9 @@ HttpResponse HttpClient::get_json(const std::string& path, long timeout_s) {
     std::string url = build_url(path);
     struct curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, ("X-Pairing-Code: " + code_).c_str());
+    if (!client_id_.empty()) {
+        headers = curl_slist_append(headers, ("X-Client-Id: " + client_id_).c_str());
+    }
     headers = curl_slist_append(headers, "Accept: application/json");
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
@@ -813,6 +822,9 @@ bool HttpClient::download_file(
 
     struct curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, ("X-Pairing-Code: " + code_).c_str());
+    if (!client_id_.empty()) {
+        headers = curl_slist_append(headers, ("X-Client-Id: " + client_id_).c_str());
+    }
     headers = curl_slist_append(headers, "Connection: keep-alive");
 
     FileDownloadContext ctx;
@@ -956,6 +968,9 @@ bool HttpClient::upload_file(
 
     struct curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, ("X-Pairing-Code: " + code_).c_str());
+    if (!client_id_.empty()) {
+        headers = curl_slist_append(headers, ("X-Client-Id: " + client_id_).c_str());
+    }
     headers = curl_slist_append(headers, ("X-Upload-Id: " + upload_id).c_str());
     headers = curl_slist_append(headers, ("X-File-Name: " + encoded_name).c_str());
     headers = curl_slist_append(headers, ("X-File-Size: " + std::to_string(total_size)).c_str());
@@ -1050,6 +1065,9 @@ bool HttpClient::get_upload_status(
     std::string url = build_url("/files/upload/" + upload_id);
     struct curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, ("X-Pairing-Code: " + code_).c_str());
+    if (!client_id_.empty()) {
+        headers = curl_slist_append(headers, ("X-Client-Id: " + client_id_).c_str());
+    }
 
     std::string resp_body;
     FileUploadHeaderContext hdr_ctx;

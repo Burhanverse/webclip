@@ -6,9 +6,31 @@
 #include <QStorageInfo>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QSet>
 #include <chrono>
+#if defined(_WIN32)
+#include <cstdio>
+#endif
 
 namespace webclip {
+
+namespace {
+
+void write_mark_of_the_web(const QString& target_path) {
+#if defined(_WIN32)
+    std::wstring ads_path = target_path.toStdWString() + L":Zone.Identifier";
+    FILE* f = _wfopen(ads_path.c_str(), L"wb");
+    if (f) {
+        static const char kZoneData[] = "[ZoneTransfer]\r\nZoneId=3\r\n";
+        std::fwrite(kZoneData, 1, sizeof(kZoneData) - 1, f);
+        std::fclose(f);
+    }
+#else
+    Q_UNUSED(target_path);
+#endif
+}
+
+}
 
 FileDownloadManager::FileDownloadManager()
     : FileDownloadManager(nullptr) {
@@ -159,6 +181,7 @@ bool FileDownloadManager::process_single_task(const FileOfferTask& task) {
         int64_t part_size = part_info.size();
         if (part_size == task.size) {
             if (QFile::rename(part_path, target_path)) {
+                write_mark_of_the_web(target_path);
                 handle_file_completed(task, target_path);
                 return true;
             }
@@ -194,6 +217,7 @@ bool FileDownloadManager::process_single_task(const FileOfferTask& task) {
             QFileInfo fi(part_path);
             if (fi.size() == task.size) {
                 if (QFile::rename(part_path, target_path)) {
+                    write_mark_of_the_web(target_path);
                     download_success = true;
                     break;
                 } else {
@@ -217,6 +241,7 @@ bool FileDownloadManager::process_single_task(const FileOfferTask& task) {
             QFileInfo fi(part_path);
             if (fi.size() == task.size) {
                 if (QFile::rename(part_path, target_path)) {
+                    write_mark_of_the_web(target_path);
                     download_success = true;
                     break;
                 }
@@ -481,6 +506,37 @@ QString FileDownloadManager::get_download_directory() {
         dir = dl_loc + QStringLiteral("/WebClip");
     }
     return dir;
+}
+
+bool FileDownloadManager::is_potentially_executable_file(const QString& path) {
+    if (path.isEmpty()) {
+        return false;
+    }
+    QFileInfo fi(path);
+    const QString ext = fi.suffix().toLower();
+    static const QSet<QString> dangerousExts = {
+        QStringLiteral("exe"), QStringLiteral("bat"), QStringLiteral("cmd"),
+        QStringLiteral("com"), QStringLiteral("msi"), QStringLiteral("msp"),
+        QStringLiteral("ps1"), QStringLiteral("vbs"), QStringLiteral("vbe"),
+        QStringLiteral("js"), QStringLiteral("jse"), QStringLiteral("wsf"),
+        QStringLiteral("wsh"), QStringLiteral("scr"), QStringLiteral("pif"),
+        QStringLiteral("lnk"), QStringLiteral("hta"), QStringLiteral("cpl"),
+        QStringLiteral("reg"), QStringLiteral("sh"), QStringLiteral("bash"),
+        QStringLiteral("zsh"), QStringLiteral("csh"), QStringLiteral("ksh"),
+        QStringLiteral("desktop"), QStringLiteral("appimage"), QStringLiteral("run"),
+        QStringLiteral("jar"), QStringLiteral("py"), QStringLiteral("pl"),
+        QStringLiteral("rb"), QStringLiteral("command"), QStringLiteral("dmg"),
+        QStringLiteral("pkg")
+    };
+    if (!ext.isEmpty() && dangerousExts.contains(ext)) {
+        return true;
+    }
+#if !defined(_WIN32)
+    if (fi.exists() && fi.isFile() && fi.isExecutable()) {
+        return true;
+    }
+#endif
+    return false;
 }
 
 }
