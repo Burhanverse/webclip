@@ -13,6 +13,7 @@
 #include <QUrl>
 #include <QtGlobal>
 #include <algorithm>
+#include <cmath>
 
 #include "../controllers/webclip_controller.hpp"
 #include "../models/clipboard_history_model.hpp"
@@ -63,6 +64,45 @@ QString actionIconName(ClipElement::Zone zone) {
 QColor overlayColor(bool darkBase, qreal alphaFraction) {
     return darkBase ? QColor(255, 255, 255, qRound(alphaFraction * 255))
                     : QColor(0, 0, 0, qRound(alphaFraction * 255));
+}
+
+double channelLuminance(double c) {
+    return (c <= 0.03928) ? (c / 12.92) : std::pow((c + 0.055) / 1.055, 2.4);
+}
+
+double relativeLuminance(const QColor& c) {
+    return 0.2126 * channelLuminance(c.redF())
+         + 0.7152 * channelLuminance(c.greenF())
+         + 0.0722 * channelLuminance(c.blueF());
+}
+
+double contrastRatio(const QColor& a, const QColor& b) {
+    const double l1 = relativeLuminance(a);
+    const double l2 = relativeLuminance(b);
+    const double hi = std::max(l1, l2);
+    const double lo = std::min(l1, l2);
+    return (hi + 0.05) / (lo + 0.05);
+}
+
+QColor blendColor(const QColor& a, const QColor& b, double t) {
+    return QColor::fromRgbF(
+        a.redF() + (b.redF() - a.redF()) * t,
+        a.greenF() + (b.greenF() - a.greenF()) * t,
+        a.blueF() + (b.blueF() - a.blueF()) * t,
+        a.alphaF() + (b.alphaF() - a.alphaF()) * t);
+}
+
+QColor ensureLinkContrast(const QColor& preferred, const QColor& fallbackText, const QColor& bg) {
+    if (contrastRatio(preferred, bg) >= 5.5) {
+        return preferred;
+    }
+    for (int step = 1; step <= 10; ++step) {
+        QColor candidate = blendColor(preferred, fallbackText, step / 10.0);
+        if (contrastRatio(candidate, bg) >= 5.5) {
+            return candidate;
+        }
+    }
+    return fallbackText;
 }
 
 void drawRoundedImage(QPainter* p, const QPixmap& img, const QRectF& rect,
@@ -195,11 +235,11 @@ void ClipElement::rebuildText() {
     bodyFont_ = theme->bodyMedium();
     timeFont_ = theme->labelSmall();
 
-    textColor_ =
-        fromPhone_ ? theme->onSecondaryContainer() : theme->onPrimaryContainer();
-    linkColor_ = theme->primary();
     bubbleColor_ =
         fromPhone_ ? theme->secondaryContainer() : theme->primaryContainer();
+    textColor_ =
+        fromPhone_ ? theme->onSecondaryContainer() : theme->onPrimaryContainer();
+    linkColor_ = ensureLinkContrast(theme->primary(), textColor_, bubbleColor_);
 
     if (isImage_ || type_ == ClipType::File) {
         text_ = ClipTextLayout();
@@ -573,7 +613,11 @@ void ClipElement::paint(const PaintContext& context) const {
         da.topLeft = textAreaRect_.topLeft();
         da.clip = context.clipItemCoords;
         if (context.withInteractionChrome && hasSelection()) {
-            da.selectionColor = theme->primary();
+            QColor sel = contrastRatio(theme->primary(), bubbleColor_) >= 2.5
+                ? theme->primary()
+                : textColor_;
+            sel.setAlphaF(theme->isDark() ? 0.28f : 0.22f);
+            da.selectionColor = sel;
             da.selectionStart = std::min(selAnchor_, selCursor_);
             da.selectionEnd = std::max(selAnchor_, selCursor_);
         }
