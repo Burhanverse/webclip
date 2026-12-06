@@ -95,6 +95,13 @@ jobs:
       - name: Setup MSVC
         uses: Eden-CI/msvc-dev-cmd@master
 
+      - name: Upgrade LLVM
+        shell: pwsh
+        run: |
+          choco upgrade llvm --no-progress -y
+          echo "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & "C:\Program Files\LLVM\bin\clang-cl.exe" --version
+
       - name: Determine project version
         shell: pwsh
         run: |
