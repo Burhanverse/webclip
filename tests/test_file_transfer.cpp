@@ -280,6 +280,10 @@ private slots:
     void testClipboardTextWithImagePathPushesImageNotText();
     void testClipboardTextWithNonImageOrMissingFilePushesText();
     void testIsPotentiallyExecutableFile();
+    void testTokenKeyedPartIsolationAndStalePrune();
+    void testSanitizeFileNameEmojiSurrogateSafe();
+    void testContentRangeMismatchAborts206();
+    void testPartialBatchCompletionEmitsPerFileCallback();
 };
 
 void TestFileTransfer::initTestCase() {
@@ -319,9 +323,9 @@ void TestFileTransfer::testSanitizeFileNameLengthCap() {
     QString longName(300, 'a');
     longName += ".txt";
     QString sanitized = webclip::FileDownloadManager::sanitize_file_name(longName);
-    QVERIFY(sanitized.toUtf8().size() <= 255);
+    QVERIFY(sanitized.toUtf8().size() <= 235);
     QVERIFY(sanitized.endsWith(".txt"));
-    QCOMPARE(sanitized.size(), 255);
+    QCOMPARE(sanitized.size(), 235);
 }
 
 void TestFileTransfer::testSanitizeFileNameUnicode() {
@@ -458,7 +462,7 @@ void TestFileTransfer::testResumeFromPartViaRange206() {
     QSettings settings("Burhanverse", "WebClip");
     settings.setValue("downloadDirectory", tempDir.path());
 
-    QString partPath = tempDir.path() + "/resume.bin.part";
+    QString partPath = webclip::FileDownloadManager::part_file_path(tempDir.path(), "resume1");
     QFile partFile(partPath);
     QVERIFY(partFile.open(QIODevice::WriteOnly));
     partFile.write(QByteArray(40, 'A'));
@@ -504,7 +508,7 @@ void TestFileTransfer::testServerIgnoringRange200TruncatesAndRestarts() {
     QSettings settings("Burhanverse", "WebClip");
     settings.setValue("downloadDirectory", tempDir.path());
 
-    QString partPath = tempDir.path() + "/ignore_range.bin.part";
+    QString partPath = webclip::FileDownloadManager::part_file_path(tempDir.path(), "ignore1");
     QFile partFile(partPath);
     QVERIFY(partFile.open(QIODevice::WriteOnly));
     partFile.write(QByteArray(40, 'Z'));
@@ -549,7 +553,7 @@ void TestFileTransfer::test416WithPartEqualsOfferedSizeRenames() {
     QSettings settings("Burhanverse", "WebClip");
     settings.setValue("downloadDirectory", tempDir.path());
 
-    QString partPath = tempDir.path() + "/done416.bin.part";
+    QString partPath = webclip::FileDownloadManager::part_file_path(tempDir.path(), "done416");
     QFile partFile(partPath);
     QVERIFY(partFile.open(QIODevice::WriteOnly));
     partFile.write(QByteArray(100, 'D'));
@@ -592,7 +596,7 @@ void TestFileTransfer::test416WithLargerPartDeletesAndRestarts() {
     QSettings settings("Burhanverse", "WebClip");
     settings.setValue("downloadDirectory", tempDir.path());
 
-    QString partPath = tempDir.path() + "/corrupt_large.bin.part";
+    QString partPath = webclip::FileDownloadManager::part_file_path(tempDir.path(), "corrupt1");
     QFile partFile(partPath);
     QVERIFY(partFile.open(QIODevice::WriteOnly));
     partFile.write(QByteArray(150, 'X'));
@@ -731,7 +735,7 @@ void TestFileTransfer::testConnectionDroppedMidBodyKeepsPartAndResumes() {
     settings.setValue("downloadDirectory", tempDir.path());
 
     QString finalPath = tempDir.path() + "/dropped.bin";
-    QString partPath = finalPath + ".part";
+    QString partPath = webclip::FileDownloadManager::part_file_path(tempDir.path(), "dropped");
 
     webclip::HttpClient client("127.0.0.1", server.port(), "1234", false, true);
     std::atomic<bool> cancel_flag{false};
@@ -2742,6 +2746,133 @@ void TestFileTransfer::testIsPotentiallyExecutableFile() {
     QVERIFY(!webclip::FileDownloadManager::is_potentially_executable_file("/tmp/photo.png"));
     QVERIFY(!webclip::FileDownloadManager::is_potentially_executable_file("/tmp/report.pdf"));
     QVERIFY(!webclip::FileDownloadManager::is_potentially_executable_file(""));
+}
+
+void TestFileTransfer::testTokenKeyedPartIsolationAndStalePrune() {
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    QString p1 = webclip::FileDownloadManager::part_file_path(tempDir.path(), "tokenA");
+    QString p2 = webclip::FileDownloadManager::part_file_path(tempDir.path(), "tokenB");
+    QVERIFY(p1 != p2);
+    QFile f1(p1);
+    QVERIFY(f1.open(QIODevice::WriteOnly));
+    f1.write("abc");
+    f1.close();
+    QVERIFY(QFile::exists(p1));
+    webclip::FileDownloadManager::prune_stale_part_files(tempDir.path(), -1);
+    QVERIFY(!QFile::exists(p1));
+}
+
+void TestFileTransfer::testSanitizeFileNameEmojiSurrogateSafe() {
+    QString emojis;
+    for (int i = 0; i < 80; ++i) {
+        emojis += QString::fromUtf8("\xF0\x9F\x98\x80");
+    }
+    emojis += ".png";
+    QString sanitized = webclip::FileDownloadManager::sanitize_file_name(emojis);
+    QVERIFY(sanitized.toUtf8().size() <= 235);
+    QVERIFY(sanitized.endsWith(".png"));
+    for (int i = 0; i < sanitized.size(); ++i) {
+        QChar c = sanitized.at(i);
+        if (c.isHighSurrogate()) {
+            QVERIFY(i + 1 < sanitized.size() && sanitized.at(i + 1).isLowSurrogate());
+            ++i;
+        } else {
+            QVERIFY(!c.isLowSurrogate());
+        }
+    }
+}
+
+void TestFileTransfer::testContentRangeMismatchAborts206() {
+    FakeHttpServer server;
+    QVERIFY(server.start([](int fd, const std::string&, const std::string&, const auto&) {
+        FakeHttpServer::send_response(
+            fd,
+            206,
+            "Partial Content",
+            {{"Content-Type", "application/octet-stream"}, {"Content-Range", "bytes 0-9/100"}},
+            std::string(10, 'Z'));
+    }));
+
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    QString partPath = webclip::FileDownloadManager::part_file_path(tempDir.path(), "mismatch");
+    {
+        QFile pf(partPath);
+        QVERIFY(pf.open(QIODevice::WriteOnly));
+        pf.write(QByteArray(40, 'A'));
+        pf.close();
+    }
+
+    webclip::HttpClient client("127.0.0.1", server.port(), "1234", false, true);
+    std::atomic<bool> cancel_flag{false};
+    int http_code = 0;
+    int retry_after = 0;
+    bool ok = client.download_file("/files/mismatch", partPath.toStdString(), 40, nullptr, cancel_flag, http_code, retry_after);
+    QVERIFY(!ok);
+    QCOMPARE(QFileInfo(partPath).size(), 40);
+}
+
+void TestFileTransfer::testPartialBatchCompletionEmitsPerFileCallback() {
+    FakeHttpServer server;
+    QVERIFY(server.start([](int fd, const std::string&, const std::string& path, const auto&) {
+        if (path == "/files/tok1") {
+            FakeHttpServer::send_response(fd, 404, "Not Found", {{"Content-Type", "application/json"}}, "{\"ok\":false}");
+        } else {
+            FakeHttpServer::send_response(fd, 200, "OK", {{"Content-Type", "application/octet-stream"}}, "hello");
+        }
+    }));
+
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    QSettings settings("Burhanverse", "WebClip");
+    settings.setValue("downloadDirectory", tempDir.path());
+
+    webclip::FileDownloadManager mgr;
+    std::atomic<int> fileCompletedCount{0};
+    std::atomic<int> batchFailedCount{0};
+    std::atomic<int> batchDoneCount{0};
+    mgr.set_file_completed_callback([&](const std::string&, int, const webclip::FileDownloadResult& res) {
+        if (res.transfer_id == "tok2") {
+            fileCompletedCount.fetch_add(1);
+        }
+    });
+    mgr.set_detailed_failure_callback([&](const std::string&, const std::string&, const std::string&, const std::string&) {
+        batchFailedCount.fetch_add(1);
+    });
+    mgr.set_completion_callback([&](const std::string&, const std::vector<webclip::FileDownloadResult>& files) {
+        if (files.size() == 1) {
+            batchDoneCount.fetch_add(1);
+        }
+    });
+
+    webclip::FileOfferTask t1;
+    t1.token = "tok1";
+    t1.name = "missing.txt";
+    t1.size = 5;
+    t1.batch_id = "partial-batch";
+    t1.index = 1;
+    t1.total = 2;
+    t1.host = "127.0.0.1";
+    t1.port = server.port();
+    t1.pairing_code = "1234";
+
+    webclip::FileOfferTask t2 = t1;
+    t2.token = "tok2";
+    t2.name = "good.txt";
+    t2.index = 2;
+
+    mgr.enqueue_task(t1);
+    mgr.enqueue_task(t2);
+
+    for (int i = 0; i < 40 && (fileCompletedCount.load() == 0 || batchDoneCount.load() == 0); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    QCOMPARE(batchFailedCount.load(), 1);
+    QCOMPARE(fileCompletedCount.load(), 1);
+    QCOMPARE(batchDoneCount.load(), 1);
+    settings.remove("downloadDirectory");
 }
 
 QTEST_MAIN(TestFileTransfer)

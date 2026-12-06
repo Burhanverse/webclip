@@ -71,6 +71,8 @@ struct FileDownloadContext {
     int retry_after = 0;
     bool is_resumed = false;
     bool reset_to_zero = false;
+    bool truncate_failed = false;
+    bool content_range_mismatch = false;
     const std::atomic<bool>* cancel_flag = nullptr;
     std::function<void(int64_t downloaded, int64_t total)>* progress_cb = nullptr;
 };
@@ -111,11 +113,20 @@ size_t file_download_header_cb(char* buffer, size_t size, size_t nitems, void* u
                 if (ctx->file) {
                     std::fflush(ctx->file);
 #if defined(_WIN32)
-                    _chsize_s(_fileno(ctx->file), 0);
+                    if (_chsize_s(_fileno(ctx->file), 0) != 0) {
+                        ctx->truncate_failed = true;
+                        return 0;
+                    }
 #else
-                    if (ftruncate(fileno(ctx->file), 0) != 0) {}
+                    if (ftruncate(fileno(ctx->file), 0) != 0) {
+                        ctx->truncate_failed = true;
+                        return 0;
+                    }
 #endif
-                    std::fseek(ctx->file, 0, SEEK_SET);
+                    if (std::fseek(ctx->file, 0, SEEK_SET) != 0) {
+                        ctx->truncate_failed = true;
+                        return 0;
+                    }
                     ctx->offset = 0;
                     ctx->downloaded_bytes = 0;
                 }
@@ -136,6 +147,24 @@ size_t file_download_header_cb(char* buffer, size_t size, size_t nitems, void* u
                     seconds = seconds * 10 + (lower[i] - '0');
                 }
                 ctx->retry_after = seconds;
+            }
+        } else if (ctx->http_status == 206 && lower.rfind("content-range:", 0) == 0) {
+            size_t bytes_pos = lower.find("bytes");
+            if (bytes_pos != std::string::npos) {
+                size_t num_start = lower.find_first_of("0123456789", bytes_pos + 5);
+                if (num_start != std::string::npos) {
+                    int64_t range_start = 0;
+                    for (size_t i = num_start; i < lower.size() && std::isdigit(static_cast<unsigned char>(lower[i])); ++i) {
+                        range_start = range_start * 10 + (lower[i] - '0');
+                    }
+                    if (range_start != ctx->offset) {
+                        ctx->content_range_mismatch = true;
+                        return 0;
+                    }
+                } else {
+                    ctx->content_range_mismatch = true;
+                    return 0;
+                }
             }
         }
     }
@@ -234,6 +263,7 @@ int file_upload_seek_cb(void* userp, curl_off_t offset, int origin) {
         return CURL_SEEKFUNC_CANTSEEK;
     }
 #endif
+    ctx->uploaded_bytes = target - ctx->start_offset;
     return CURL_SEEKFUNC_OK;
 }
 
@@ -798,9 +828,43 @@ bool HttpClient::download_file(
     }
 
 #if defined(_WIN32)
-    FILE* file = _wfopen(utf8_to_wide(target_part_path).c_str(), (offset > 0) ? L"ab" : L"wb");
+    auto to_win_long_path = [](const std::wstring& wpath) -> std::wstring {
+        if (wpath.size() >= 240 && wpath.rfind(L"\\\\?\\", 0) != 0) {
+            if (wpath.rfind(L"\\\\", 0) == 0) {
+                return L"\\\\?\\UNC\\" + wpath.substr(2);
+            }
+            return L"\\\\?\\" + wpath;
+        }
+        return wpath;
+    };
+    std::wstring wide_part_path = to_win_long_path(utf8_to_wide(target_part_path));
+    FILE* file = nullptr;
+    if (offset > 0) {
+        file = _wfopen(wide_part_path.c_str(), L"r+b");
+        if (!file) {
+            offset = 0;
+            file = _wfopen(wide_part_path.c_str(), L"wb");
+        } else if (_fseeki64(file, offset, SEEK_SET) != 0) {
+            std::fclose(file);
+            return false;
+        }
+    } else {
+        file = _wfopen(wide_part_path.c_str(), L"wb");
+    }
 #else
-    FILE* file = std::fopen(target_part_path.c_str(), (offset > 0) ? "ab" : "wb");
+    FILE* file = nullptr;
+    if (offset > 0) {
+        file = std::fopen(target_part_path.c_str(), "r+b");
+        if (!file) {
+            offset = 0;
+            file = std::fopen(target_part_path.c_str(), "wb");
+        } else if (fseeko(file, static_cast<off_t>(offset), SEEK_SET) != 0) {
+            std::fclose(file);
+            return false;
+        }
+    } else {
+        file = std::fopen(target_part_path.c_str(), "wb");
+    }
 #endif
     if (!file) {
         return false;
@@ -880,13 +944,13 @@ bool HttpClient::download_file(
 
     if (out_http_code >= 400 && offset == 0) {
 #if defined(_WIN32)
-        _wremove(utf8_to_wide(target_part_path).c_str());
+        _wremove(wide_part_path.c_str());
 #else
         std::remove(target_part_path.c_str());
 #endif
     }
 
-    if (cancel_flag.load() || res == CURLE_ABORTED_BY_CALLBACK) {
+    if (cancel_flag.load() || res == CURLE_ABORTED_BY_CALLBACK || ctx.truncate_failed || ctx.content_range_mismatch) {
         return false;
     }
 
@@ -918,7 +982,15 @@ bool HttpClient::upload_file(
     }
 
 #if defined(_WIN32)
-    FILE* file = _wfopen(utf8_to_wide(source_file_path).c_str(), L"rb");
+    std::wstring wide_src_path = utf8_to_wide(source_file_path);
+    if (wide_src_path.size() >= 240 && wide_src_path.rfind(L"\\\\?\\", 0) != 0) {
+        if (wide_src_path.rfind(L"\\\\", 0) == 0) {
+            wide_src_path = L"\\\\?\\UNC\\" + wide_src_path.substr(2);
+        } else {
+            wide_src_path = L"\\\\?\\" + wide_src_path;
+        }
+    }
+    FILE* file = _wfopen(wide_src_path.c_str(), L"rb");
 #else
     FILE* file = std::fopen(source_file_path.c_str(), "rb");
 #endif

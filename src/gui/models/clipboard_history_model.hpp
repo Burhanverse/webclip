@@ -39,6 +39,7 @@ struct ClipItem {
     qint64 fileSize = 0;
     QString localFilePath;
     QString batchId;
+    QString transferId;
     int batchIndex = 1;
     int batchTotal = 1;
     FileStatus fileStatus = FileStatus::Completed;
@@ -109,7 +110,8 @@ public:
         BatchIndexRole,
         BatchTotalRole,
         FileStatusRole,
-        BytesTransferredRole
+        BytesTransferredRole,
+        TransferIdRole
     };
 
     explicit ClipboardHistoryModel(QObject* parent = nullptr);
@@ -120,12 +122,12 @@ public:
 
     Q_INVOKABLE void addClip(const QString& text, const QString& source);
     Q_INVOKABLE void addClipImage(const QString& imageData, const QString& mimeType, int size, const QString& source);
-    Q_INVOKABLE void addClipFile(const QString& fileName, qint64 fileSize, const QString& localFilePath, const QString& mimeType, const QString& source, const QString& batchId = "", int batchIndex = 1, int batchTotal = 1, FileStatus status = FileStatus::Completed);
+    Q_INVOKABLE void addClipFile(const QString& fileName, qint64 fileSize, const QString& localFilePath, const QString& mimeType, const QString& source, const QString& batchId = "", int batchIndex = 1, int batchTotal = 1, FileStatus status = FileStatus::Completed, const QString& transferId = QString());
     Q_INVOKABLE void updateFileStatus(const QString& id, FileStatus status, qint64 bytesTransferred = 0);
     Q_INVOKABLE void updateFileStatusByBatch(const QString& batchId, FileStatus status);
-    Q_INVOKABLE void updateFileProgress(const QString& batchId, int index, const QString& fileName, qint64 bytesTransferred, qint64 totalBytes = 0);
-    Q_INVOKABLE void updateFileCompleted(const QString& batchId, int index, const QString& fileName, const QString& localFilePath, qint64 fileSize = 0, const QString& mimeType = QString());
-    Q_INVOKABLE void updateFileFailed(const QString& batchId, const QString& fileName);
+    Q_INVOKABLE void updateFileProgress(const QString& batchId, int index, const QString& fileName, qint64 bytesTransferred, qint64 totalBytes = 0, const QString& transferId = QString());
+    Q_INVOKABLE void updateFileCompleted(const QString& batchId, int index, const QString& fileName, const QString& localFilePath, qint64 fileSize = 0, const QString& mimeType = QString(), const QString& transferId = QString());
+    Q_INVOKABLE void updateFileFailed(const QString& batchId, const QString& fileName, const QString& transferId = QString());
     Q_INVOKABLE void cancelActiveTransfers();
     Q_INVOKABLE void removeClip(int index);
     Q_INVOKABLE void removeClipById(const QString& clipId);

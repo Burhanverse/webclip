@@ -7,6 +7,8 @@
 #include <QSettings>
 #include <QStandardPaths>
 #include <QSet>
+#include <QUuid>
+#include <QDateTime>
 #include <chrono>
 #if defined(_WIN32)
 #include <cstdio>
@@ -88,6 +90,16 @@ void FileDownloadManager::set_progress_callback(ProgressCallback cb) {
     progress_cb_ = std::move(cb);
 }
 
+void FileDownloadManager::set_detailed_progress_callback(DetailedProgressCallback cb) {
+    std::lock_guard<std::mutex> lock(callback_mutex_);
+    detailed_progress_cb_ = std::move(cb);
+}
+
+void FileDownloadManager::set_file_completed_callback(FileCompletedCallback cb) {
+    std::lock_guard<std::mutex> lock(callback_mutex_);
+    file_completed_cb_ = std::move(cb);
+}
+
 void FileDownloadManager::set_completion_callback(CompletionCallback cb) {
     std::lock_guard<std::mutex> lock(callback_mutex_);
     completion_cb_ = std::move(cb);
@@ -101,6 +113,11 @@ void FileDownloadManager::set_completion_callback(SimpleCompletionCallback cb) {
 void FileDownloadManager::set_failure_callback(FailureCallback cb) {
     std::lock_guard<std::mutex> lock(callback_mutex_);
     failure_cb_ = std::move(cb);
+}
+
+void FileDownloadManager::set_detailed_failure_callback(DetailedFailureCallback cb) {
+    std::lock_guard<std::mutex> lock(callback_mutex_);
+    detailed_failure_cb_ = std::move(cb);
 }
 
 void FileDownloadManager::set_low_speed_options(long limit_bytes_per_sec, long time_seconds) {
@@ -157,23 +174,28 @@ bool FileDownloadManager::process_single_task(const FileOfferTask& task) {
         }
     }
     if (!client) {
-        report_failure(task.name, "No active connection to phone");
+        report_failure(task, task.name, "No active connection to phone");
         return false;
     }
     client->set_low_speed_options(low_speed_limit_, low_speed_time_);
 
     QString download_dir = get_download_directory();
-    QDir().mkpath(download_dir);
+    if (!QDir().mkpath(download_dir)) {
+        report_failure(task, task.name, "Failed to create download directory");
+        return false;
+    }
 
     QString space_err;
     if (!check_storage_space(download_dir, task.size, &space_err)) {
-        report_failure(task.name, space_err.toStdString());
+        report_failure(task, task.name, space_err.toStdString());
         return false;
     }
 
     QString clean_name = sanitize_file_name(QString::fromStdString(task.name));
     QString target_path = resolve_unique_path(download_dir, clean_name);
-    QString part_path = target_path + QStringLiteral(".part");
+    QString part_path = task.token.empty()
+        ? (target_path + QStringLiteral(".part"))
+        : part_file_path(download_dir, QString::fromStdString(task.token));
 
     QFileInfo part_info(part_path);
     int64_t offset = 0;
@@ -221,19 +243,20 @@ bool FileDownloadManager::process_single_task(const FileOfferTask& task) {
                     download_success = true;
                     break;
                 } else {
-                    report_failure(clean_name.toStdString(), "Failed to rename .part file");
+                    report_failure(task, clean_name.toStdString(), "Failed to rename .part file");
                     return false;
                 }
             }
         }
 
         if (cancel_current_flag_.load() || stop_flag_.load()) {
+            QFile::remove(part_path);
             return false;
         }
 
         if (http_code == 404 || http_code == 410) {
             QFile::remove(part_path);
-            report_failure(clean_name.toStdString(), "Offer expired or not found (HTTP " + std::to_string(http_code) + ")");
+            report_failure(task, clean_name.toStdString(), "Offer expired or not found (HTTP " + std::to_string(http_code) + ")");
             return false;
         }
 
@@ -279,9 +302,16 @@ bool FileDownloadManager::process_single_task(const FileOfferTask& task) {
         return true;
     }
 
-    if (!cancel_current_flag_.load() && !stop_flag_.load()) {
-        report_failure(clean_name.toStdString(), "Download failed after retries");
+    if (cancel_current_flag_.load() || stop_flag_.load()) {
+        QFile::remove(part_path);
+        return false;
     }
+
+    QFileInfo leftover(part_path);
+    if (leftover.exists() && leftover.size() != task.size) {
+        QFile::remove(part_path);
+    }
+    report_failure(task, clean_name.toStdString(), "Download failed after retries");
     return false;
 }
 
@@ -293,24 +323,44 @@ void FileDownloadManager::report_progress(const FileOfferTask& task, const QStri
     last_progress_report_ms_ = now;
 
     ProgressCallback cb;
+    DetailedProgressCallback detailed_cb;
     {
         std::lock_guard<std::mutex> lock(callback_mutex_);
         cb = progress_cb_;
+        detailed_cb = detailed_progress_cb_;
     }
     if (cb) {
         cb(task.batch_id, task.index, (task.total > 0 ? task.total : 1), downloaded, total, clean_name.toStdString());
     }
+    if (detailed_cb) {
+        detailed_cb(task.batch_id, task.token, task.index, (task.total > 0 ? task.total : 1), downloaded, total, clean_name.toStdString());
+    }
 }
 
-void FileDownloadManager::report_failure(const std::string& file_name, const std::string& reason) {
+void FileDownloadManager::report_failure(const FileOfferTask& task, const std::string& file_name, const std::string& reason) {
+    if (task.batch_id != current_batch_id_) {
+        current_batch_id_ = task.batch_id;
+        batch_total_ = (task.total > 0) ? task.total : 1;
+        batch_completed_ = 0;
+        batch_failed_ = 0;
+        current_batch_results_.clear();
+    }
+    batch_failed_++;
+
     FailureCallback cb;
+    DetailedFailureCallback detailed_cb;
     {
         std::lock_guard<std::mutex> lock(callback_mutex_);
         cb = failure_cb_;
+        detailed_cb = detailed_failure_cb_;
     }
     if (cb) {
         cb(file_name, reason);
     }
+    if (detailed_cb) {
+        detailed_cb(task.batch_id, task.token, file_name, reason);
+    }
+    finalize_batch_if_done(task);
 }
 
 void FileDownloadManager::handle_file_completed(const FileOfferTask& task, const QString& local_path) {
@@ -318,14 +368,29 @@ void FileDownloadManager::handle_file_completed(const FileOfferTask& task, const
         current_batch_id_ = task.batch_id;
         batch_total_ = (task.total > 0) ? task.total : 1;
         batch_completed_ = 0;
+        batch_failed_ = 0;
         current_batch_results_.clear();
     }
     batch_completed_++;
-    FileDownloadResult res{task.name, local_path.toStdString(), task.size, task.mime_type};
+    FileDownloadResult res{task.name, local_path.toStdString(), task.size, task.mime_type, task.token};
     current_batch_results_.push_back(res);
 
+    FileCompletedCallback file_cb;
+    {
+        std::lock_guard<std::mutex> lock(callback_mutex_);
+        file_cb = file_completed_cb_;
+    }
+    if (file_cb) {
+        file_cb(task.batch_id, task.index, res);
+    }
+
+    finalize_batch_if_done(task);
+}
+
+void FileDownloadManager::finalize_batch_if_done(const FileOfferTask& task) {
     bool batch_done = false;
-    if (task.total > 0 && batch_completed_ >= task.total) {
+    int processed = batch_completed_ + batch_failed_;
+    if (task.total > 0 && processed >= task.total) {
         batch_done = true;
     } else {
         std::lock_guard<std::mutex> lock(queue_mutex_);
@@ -335,22 +400,25 @@ void FileDownloadManager::handle_file_completed(const FileOfferTask& task, const
     }
 
     if (batch_done) {
-        CompletionCallback cb;
-        SimpleCompletionCallback simple_cb;
-        {
-            std::lock_guard<std::mutex> lock(callback_mutex_);
-            cb = completion_cb_;
-            simple_cb = simple_completion_cb_;
-        }
-        if (cb) {
-            cb(task.batch_id, current_batch_results_);
-        }
-        if (simple_cb) {
-            simple_cb(task.batch_id, batch_completed_);
+        if (!current_batch_results_.empty()) {
+            CompletionCallback cb;
+            SimpleCompletionCallback simple_cb;
+            {
+                std::lock_guard<std::mutex> lock(callback_mutex_);
+                cb = completion_cb_;
+                simple_cb = simple_completion_cb_;
+            }
+            if (cb) {
+                cb(task.batch_id, current_batch_results_);
+            }
+            if (simple_cb) {
+                simple_cb(task.batch_id, batch_completed_);
+            }
         }
         current_batch_results_.clear();
         current_batch_id_.clear();
         batch_completed_ = 0;
+        batch_failed_ = 0;
         batch_total_ = 0;
     }
 }
@@ -435,19 +503,23 @@ QString FileDownloadManager::sanitize_file_name(const QString& raw_name) {
 
     QByteArray ext_utf8 = ext.toUtf8();
     QByteArray stem_utf8 = stem.toUtf8();
-    const int max_bytes = 255;
+    const int max_bytes = 235;
+
+    auto chop_utf8_safe = [](QString& str, int limit) {
+        while (!str.isEmpty() && str.toUtf8().size() > limit) {
+            str.chop(1);
+            if (!str.isEmpty() && str.back().isHighSurrogate()) {
+                str.chop(1);
+            }
+        }
+    };
 
     if (ext_utf8.size() + stem_utf8.size() > max_bytes) {
         if (ext_utf8.size() < max_bytes) {
-            int allowed_stem_bytes = max_bytes - ext_utf8.size();
-            while (!stem.isEmpty() && stem.toUtf8().size() > allowed_stem_bytes) {
-                stem.chop(1);
-            }
+            chop_utf8_safe(stem, max_bytes - ext_utf8.size());
             s = stem + ext;
         } else {
-            while (!s.isEmpty() && s.toUtf8().size() > max_bytes) {
-                s.chop(1);
-            }
+            chop_utf8_safe(s, max_bytes);
         }
     }
 
@@ -469,14 +541,62 @@ QString FileDownloadManager::resolve_unique_path(const QString& target_dir, cons
     QString stem = (dot_idx > 0) ? sanitized_name.left(dot_idx) : sanitized_name;
     QString ext = (dot_idx > 0) ? sanitized_name.mid(dot_idx) : QString();
 
+    auto fit_candidate = [](const QString& s_in, const QString& suffix_in, const QString& e_in) -> QString {
+        QString s_copy = s_in;
+        const int max_candidate_bytes = 250;
+        int fixed_bytes = suffix_in.toUtf8().size() + e_in.toUtf8().size();
+        while (!s_copy.isEmpty() && s_copy.toUtf8().size() + fixed_bytes > max_candidate_bytes) {
+            s_copy.chop(1);
+            if (!s_copy.isEmpty() && s_copy.back().isHighSurrogate()) {
+                s_copy.chop(1);
+            }
+        }
+        return s_copy + suffix_in + e_in;
+    };
+
     for (int i = 1; i <= 99999; ++i) {
-        QString candidate_name = QStringLiteral("%1 (%2)%3").arg(stem).arg(i).arg(ext);
+        QString suffix = QStringLiteral(" (%1)").arg(i);
+        QString candidate_name = fit_candidate(stem, suffix, ext);
         QString candidate_path = dir.filePath(candidate_name);
         if (!QFile::exists(candidate_path)) {
             return candidate_path;
         }
     }
-    return base_path;
+    QString fallback_suffix = QStringLiteral(" (%1)").arg(QUuid::createUuid().toString(QUuid::WithoutBraces).left(8));
+    return dir.filePath(fit_candidate(stem, fallback_suffix, ext));
+}
+
+QString FileDownloadManager::part_file_path(const QString& target_dir, const QString& token) {
+    QString safe_token;
+    safe_token.reserve(64);
+    for (int i = 0; i < token.size() && safe_token.size() < 64; ++i) {
+        QChar ch = token.at(i);
+        if (ch.isLetterOrNumber() || ch == QLatin1Char('-') || ch == QLatin1Char('_')) {
+            safe_token.append(ch);
+        } else {
+            safe_token.append(QLatin1Char('_'));
+        }
+    }
+    if (safe_token.isEmpty()) {
+        safe_token = QStringLiteral("anon");
+    }
+    return QDir(target_dir).filePath(QStringLiteral(".webclip-%1.part").arg(safe_token));
+}
+
+void FileDownloadManager::prune_stale_part_files(const QString& target_dir, qint64 max_age_seconds) {
+    QDir dir(target_dir);
+    if (!dir.exists()) {
+        return;
+    }
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    const QFileInfoList entries = dir.entryInfoList(
+        QStringList() << QStringLiteral(".webclip-*.part") << QStringLiteral("*.part"),
+        QDir::Files | QDir::Hidden);
+    for (const QFileInfo& fi : entries) {
+        if (fi.lastModified().toUTC().secsTo(now) > max_age_seconds) {
+            QFile::remove(fi.absoluteFilePath());
+        }
+    }
 }
 
 bool FileDownloadManager::check_storage_space(const QString& target_dir, int64_t needed_bytes, QString* error_msg) {
@@ -486,7 +606,7 @@ bool FileDownloadManager::check_storage_space(const QString& target_dir, int64_t
     }
     qint64 available = storage.bytesAvailable();
     const qint64 safety_buffer = 50LL * 1024LL * 1024LL;
-    if (available < static_cast<qint64>(needed_bytes) + safety_buffer) {
+    if (available < safety_buffer || available - safety_buffer < static_cast<qint64>(needed_bytes)) {
         if (error_msg) {
             *error_msg = QStringLiteral("Insufficient disk space on target device");
         }

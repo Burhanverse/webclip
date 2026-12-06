@@ -389,17 +389,19 @@ WebClipController::WebClipController(QObject* parent)
         emit matugenStatusChanged();
     });
 
+    FileDownloadManager::prune_stale_part_files(FileDownloadManager::get_download_directory());
     downloadManager_ = std::make_shared<FileDownloadManager>();
-    downloadManager_->set_progress_callback([this](const std::string& batch_id, int index, int total, int64_t downloaded, int64_t totalBytes, const std::string& name) {
+    downloadManager_->set_detailed_progress_callback([this](const std::string& batch_id, const std::string& transfer_id, int index, int total, int64_t downloaded, int64_t totalBytes, const std::string& name) {
         QPointer<WebClipController> self(this);
-        QMetaObject::invokeMethod(this, [self, batch_id, index, total, downloaded, totalBytes, name]() {
+        QMetaObject::invokeMethod(this, [self, batch_id, transfer_id, index, total, downloaded, totalBytes, name]() {
             if (!self) return;
             self->clipModel_.updateFileProgress(
                 QString::fromStdString(batch_id),
                 index,
                 QString::fromStdString(name),
                 downloaded,
-                totalBytes);
+                totalBytes,
+                QString::fromStdString(transfer_id));
             if (self->lastAnnouncedDownloadIndex_ != index) {
                 self->lastAnnouncedDownloadIndex_ = index;
                 QString msg = QStringLiteral("Downloading files (%1/%2): %3").arg(index).arg(total).arg(QString::fromStdString(name));
@@ -409,9 +411,23 @@ WebClipController::WebClipController(QObject* parent)
             emit self->activeTransfersChanged(true);
         });
     });
-    downloadManager_->set_completion_callback([this](const std::string& batch_id, const std::vector<FileDownloadResult>& files) {
+    downloadManager_->set_file_completed_callback([this](const std::string& batch_id, int index, const FileDownloadResult& f) {
         QPointer<WebClipController> self(this);
-        QMetaObject::invokeMethod(this, [self, batch_id, files]() {
+        QMetaObject::invokeMethod(this, [self, batch_id, index, f]() {
+            if (!self) return;
+            self->clipModel_.updateFileCompleted(
+                QString::fromStdString(batch_id),
+                index,
+                QString::fromStdString(f.name),
+                QString::fromStdString(f.local_path),
+                f.size,
+                QString::fromStdString(f.mime_type),
+                QString::fromStdString(f.transfer_id));
+        });
+    });
+    downloadManager_->set_completion_callback([this](const std::string&, const std::vector<FileDownloadResult>& files) {
+        QPointer<WebClipController> self(this);
+        QMetaObject::invokeMethod(this, [self, files]() {
             if (!self) return;
             self->lastAnnouncedDownloadIndex_ = -1;
             int total_files = static_cast<int>(files.size());
@@ -419,47 +435,41 @@ WebClipController::WebClipController(QObject* parent)
             emit self->showTrayNotification(QStringLiteral("WebClip File Transfer"), summary);
             emit self->showToast(summary, false);
             emit self->activeTransfersChanged(self->hasActiveTransfers());
-            for (int i = 0; i < total_files; ++i) {
-                const auto& f = files[i];
-                self->clipModel_.updateFileCompleted(
-                    QString::fromStdString(batch_id),
-                    i + 1,
-                    QString::fromStdString(f.name),
-                    QString::fromStdString(f.local_path),
-                    f.size,
-                    QString::fromStdString(f.mime_type));
-            }
             WEBCLIP_LOG(QStringLiteral("[FileTransfer] ") + summary);
         });
     });
-    downloadManager_->set_failure_callback([this](const std::string& file_name, const std::string& reason) {
+    downloadManager_->set_detailed_failure_callback([this](const std::string& batch_id, const std::string& transfer_id, const std::string& file_name, const std::string& reason) {
         QPointer<WebClipController> self(this);
-        QMetaObject::invokeMethod(this, [self, file_name, reason]() {
+        QMetaObject::invokeMethod(this, [self, batch_id, transfer_id, file_name, reason]() {
             if (!self) return;
             self->lastAnnouncedDownloadIndex_ = -1;
             emit self->showToast(QStringLiteral("Download failed for %1: %2")
                 .arg(QString::fromStdString(file_name)).arg(QString::fromStdString(reason)), true);
             emit self->activeTransfersChanged(self->hasActiveTransfers());
-            self->clipModel_.updateFileFailed(QString(), QString::fromStdString(file_name));
+            self->clipModel_.updateFileFailed(
+                QString::fromStdString(batch_id),
+                QString::fromStdString(file_name),
+                QString::fromStdString(transfer_id));
             WEBCLIP_LOG(QStringLiteral("[FileTransfer] Download failed for ") +
                 QString::fromStdString(file_name) + QStringLiteral(": ") + QString::fromStdString(reason));
         });
     });
 
     uploadManager_ = std::make_shared<FileUploadManager>();
-    uploadManager_->set_progress_callback([this](const std::string& batch_id, int index, int total, int64_t uploaded, int64_t totalBytes, const std::string& name) {
+    uploadManager_->set_detailed_progress_callback([this](const std::string& batch_id, const std::string& transfer_id, int index, int total, int64_t uploaded, int64_t totalBytes, const std::string& name) {
         if (uploaded <= 0 && totalBytes > 0) {
             return;
         }
         QPointer<WebClipController> self(this);
-        QMetaObject::invokeMethod(this, [self, batch_id, index, total, uploaded, totalBytes, name]() {
+        QMetaObject::invokeMethod(this, [self, batch_id, transfer_id, index, total, uploaded, totalBytes, name]() {
             if (!self) return;
             self->clipModel_.updateFileProgress(
                 QString::fromStdString(batch_id),
                 index,
                 QString::fromStdString(name),
                 uploaded,
-                totalBytes);
+                totalBytes,
+                QString::fromStdString(transfer_id));
             if (self->lastAnnouncedUploadIndex_ != index) {
                 self->lastAnnouncedUploadIndex_ = index;
                 QString msg = QStringLiteral("Uploading files (%1/%2): %3").arg(index).arg(total).arg(QString::fromStdString(name));
@@ -469,9 +479,23 @@ WebClipController::WebClipController(QObject* parent)
             emit self->activeTransfersChanged(true);
         });
     });
-    uploadManager_->set_completion_callback([this](const std::string& batch_id, const std::vector<FileUploadResult>& files) {
+    uploadManager_->set_file_completed_callback([this](const std::string& batch_id, int index, const FileUploadResult& f) {
         QPointer<WebClipController> self(this);
-        QMetaObject::invokeMethod(this, [self, batch_id, files]() {
+        QMetaObject::invokeMethod(this, [self, batch_id, index, f]() {
+            if (!self) return;
+            self->clipModel_.updateFileCompleted(
+                QString::fromStdString(batch_id),
+                index,
+                QString::fromStdString(f.name),
+                QString::fromStdString(f.local_path),
+                f.size,
+                QString(),
+                QString::fromStdString(f.transfer_id));
+        });
+    });
+    uploadManager_->set_completion_callback([this](const std::string&, const std::vector<FileUploadResult>& files) {
+        QPointer<WebClipController> self(this);
+        QMetaObject::invokeMethod(this, [self, files]() {
             if (!self) return;
             self->lastAnnouncedUploadIndex_ = -1;
             int total_files = static_cast<int>(files.size());
@@ -479,22 +503,12 @@ WebClipController::WebClipController(QObject* parent)
             emit self->showTrayNotification(QStringLiteral("WebClip File Transfer"), summary);
             emit self->showToast(summary, false);
             emit self->activeTransfersChanged(self->hasActiveTransfers());
-            for (int i = 0; i < total_files; ++i) {
-                const auto& f = files[i];
-                self->clipModel_.updateFileCompleted(
-                    QString::fromStdString(batch_id),
-                    i + 1,
-                    QString::fromStdString(f.name),
-                    QString::fromStdString(f.local_path),
-                    f.size,
-                    QStringLiteral("application/octet-stream"));
-            }
             WEBCLIP_LOG(QStringLiteral("[FileUpload] ") + summary);
         });
     });
-    uploadManager_->set_failure_callback([this](const std::string& file_name, const std::string& reason) {
+    uploadManager_->set_detailed_failure_callback([this](const std::string& batch_id, const std::string& transfer_id, const std::string& file_name, const std::string& reason) {
         QPointer<WebClipController> self(this);
-        QMetaObject::invokeMethod(this, [self, file_name, reason]() {
+        QMetaObject::invokeMethod(this, [self, batch_id, transfer_id, file_name, reason]() {
             if (!self) return;
             self->lastAnnouncedUploadIndex_ = -1;
             QString failureMsg = QStringLiteral("Upload failed for %1: %2")
@@ -502,7 +516,10 @@ WebClipController::WebClipController(QObject* parent)
             emit self->showTrayNotification(QStringLiteral("WebClip File Transfer"), failureMsg);
             emit self->showToast(failureMsg, true);
             emit self->activeTransfersChanged(self->hasActiveTransfers());
-            self->clipModel_.updateFileFailed(QString(), QString::fromStdString(file_name));
+            self->clipModel_.updateFileFailed(
+                QString::fromStdString(batch_id),
+                QString::fromStdString(file_name),
+                QString::fromStdString(transfer_id));
             WEBCLIP_LOG(QStringLiteral("[FileUpload] Upload failed for ") +
                 QString::fromStdString(file_name) + QStringLiteral(": ") + QString::fromStdString(reason));
         });
@@ -1123,11 +1140,11 @@ void WebClipController::startSseListener() {
                     task.index = index;
                     task.total = total;
                     task.client_id = std::move(evClientId);
-                    task.host = c->host().toStdString();
-                    task.port = c->port();
-                    task.use_https = c->useHttps();
-                    task.insecure = c->insecure();
-                    task.pairing_code = c->code().toStdString();
+                    task.host = client->get_host();
+                    task.port = client->get_port();
+                    task.use_https = client->get_use_https();
+                    task.insecure = client->get_insecure();
+                    task.pairing_code = client->get_code();
 
                     QPointer<WebClipController> selfCtrl(c);
                     QMetaObject::invokeMethod(c, [selfCtrl, task]() {
@@ -2070,6 +2087,7 @@ bool WebClipController::uploadFiles(const QStringList& filePaths) {
     for (int i = 0; i < total; ++i) {
         const QString& filePath = validFiles.at(i);
         QFileInfo fi(filePath);
+        QString uploadId = QUuid::createUuid().toString(QUuid::WithoutBraces);
         clipModel_.addClipFile(
             fi.fileName(),
             fi.size(),
@@ -2079,10 +2097,11 @@ bool WebClipController::uploadFiles(const QStringList& filePaths) {
             batchId,
             i + 1,
             total,
-            FileStatus::Transferring
+            FileStatus::Transferring,
+            uploadId
         );
         FileUploadTask task;
-        task.upload_id = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+        task.upload_id = uploadId.toStdString();
         task.local_path = filePath.toStdString();
         task.file_name = fi.fileName().toStdString();
         task.file_size = fi.size();
@@ -2229,7 +2248,9 @@ void WebClipController::onIncomingBatchDebounced(const QString& batchId) {
         }
         int count = static_cast<int>(ctx->tasks.size());
         for (int i = 0; i < count; ++i) {
-            const auto& t = ctx->tasks[i];
+            auto& t = ctx->tasks[i];
+            t.index = i + 1;
+            t.total = count;
             clipModel_.addClipFile(
                 QString::fromStdString(t.name),
                 t.size,
@@ -2239,7 +2260,8 @@ void WebClipController::onIncomingBatchDebounced(const QString& batchId) {
                 batchId,
                 i + 1,
                 count,
-                FileStatus::Transferring
+                FileStatus::Transferring,
+                QString::fromStdString(t.token)
             );
         }
         if (downloadManager_) {
@@ -2268,7 +2290,9 @@ void WebClipController::onIncomingBatchDebounced(const QString& batchId) {
     }
 
     for (int i = 0; i < count; ++i) {
-        const auto& t = ctx->tasks[i];
+        auto& t = ctx->tasks[i];
+        t.index = i + 1;
+        t.total = count;
         clipModel_.addClipFile(
             QString::fromStdString(t.name),
             t.size,
@@ -2278,7 +2302,8 @@ void WebClipController::onIncomingBatchDebounced(const QString& batchId) {
             batchId,
             i + 1,
             count,
-            FileStatus::Pending
+            FileStatus::Pending,
+            QString::fromStdString(t.token)
         );
     }
 

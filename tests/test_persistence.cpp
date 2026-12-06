@@ -161,6 +161,16 @@ int main(int argc, char* argv[]) {
             qCritical() << "FAIL: cancelActiveTransfers failed to cancel active transfer";
             return 1;
         }
+
+        model.addClipFile("dup.txt", 100, QString(), "text/plain", "phone", "batch-dup", 1, 2, webclip::FileStatus::Pending, "tok-dup-1");
+        model.addClipFile("dup.txt", 200, QString(), "text/plain", "phone", "batch-dup", 2, 2, webclip::FileStatus::Pending, "tok-dup-2");
+        model.updateFileProgress("batch-dup", 2, "dup.txt", 150, 200, "tok-dup-2");
+        const webclip::ClipItem* dup1 = model.getItem(2);
+        const webclip::ClipItem* dup2 = model.getItem(3);
+        if (!dup1 || !dup2 || dup1->fileStatus != webclip::FileStatus::Pending || dup2->fileStatus != webclip::FileStatus::Transferring || dup2->bytesTransferred != 150) {
+            qCritical() << "FAIL: transferId matching failed for duplicate filenames";
+            return 1;
+        }
     }
 
     qDebug() << "PASS: all persistence tests passed";

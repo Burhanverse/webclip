@@ -94,6 +94,7 @@ QVariant ClipboardHistoryModel::data(const QModelIndex& index, int role) const {
         case BatchTotalRole: return item.batchTotal;
         case FileStatusRole: return static_cast<int>(item.fileStatus);
         case BytesTransferredRole: return item.bytesTransferred;
+        case TransferIdRole: return item.transferId;
         default: return QVariant();
     }
 }
@@ -124,6 +125,7 @@ QHash<int, QByteArray> ClipboardHistoryModel::roleNames() const {
     roles[BatchTotalRole] = "batchTotal";
     roles[FileStatusRole] = "fileStatus";
     roles[BytesTransferredRole] = "bytesTransferred";
+    roles[TransferIdRole] = "transferId";
     return roles;
 }
 
@@ -242,7 +244,7 @@ void ClipboardHistoryModel::addClipImage(const QString& imageData, const QString
     emit countChanged();
 }
 
-void ClipboardHistoryModel::addClipFile(const QString& fileName, qint64 fileSize, const QString& localFilePath, const QString& mimeType, const QString& source, const QString& batchId, int batchIndex, int batchTotal, FileStatus status) {
+void ClipboardHistoryModel::addClipFile(const QString& fileName, qint64 fileSize, const QString& localFilePath, const QString& mimeType, const QString& source, const QString& batchId, int batchIndex, int batchTotal, FileStatus status, const QString& transferId) {
     if (fileName.isEmpty()) return;
 
     if (items_.size() >= maxClips()) {
@@ -265,6 +267,7 @@ void ClipboardHistoryModel::addClipFile(const QString& fileName, qint64 fileSize
     item.source = source;
     item.timestamp = QDateTime::currentMSecsSinceEpoch();
     item.batchId = batchId;
+    item.transferId = transferId;
     item.batchIndex = batchIndex;
     item.batchTotal = batchTotal;
     item.fileStatus = status;
@@ -305,75 +308,126 @@ void ClipboardHistoryModel::updateFileStatusByBatch(const QString& batchId, File
     }
 }
 
-void ClipboardHistoryModel::updateFileProgress(const QString& batchId, int index, const QString& fileName, qint64 bytesTransferred, qint64 totalBytes) {
-    for (int i = 0; i < items_.size(); ++i) {
-        auto& item = items_[i];
-        if (item.type != ClipType::File) continue;
-        bool match = false;
-        if (!batchId.isEmpty() && item.batchId == batchId) {
-            if (index > 0 && item.batchIndex == index) {
-                match = true;
-            } else if (!fileName.isEmpty() && item.fileName == fileName) {
-                match = true;
-            } else if (item.batchTotal == 1) {
-                match = true;
+void ClipboardHistoryModel::updateFileProgress(const QString& batchId, int index, const QString& fileName, qint64 bytesTransferred, qint64 totalBytes, const QString& transferId) {
+    int matchedRow = -1;
+    if (!transferId.isEmpty()) {
+        for (int i = 0; i < items_.size(); ++i) {
+            if (items_[i].type == ClipType::File && items_[i].transferId == transferId) {
+                matchedRow = i;
+                break;
             }
-        } else if (batchId.isEmpty() && !fileName.isEmpty() && item.fileName == fileName) {
-            match = true;
-        }
-        if (match) {
-            item.fileStatus = FileStatus::Transferring;
-            item.bytesTransferred = bytesTransferred;
-            if (totalBytes > 0 && item.fileSize <= 0) {
-                item.fileSize = totalBytes;
-            }
-            emit dataChanged(this->index(i), this->index(i));
-            return;
         }
     }
-    addClipFile(fileName, totalBytes > 0 ? totalBytes : bytesTransferred, QString(), QString(), QStringLiteral("phone"), batchId, index > 0 ? index : 1, 1, FileStatus::Transferring);
+    if (matchedRow < 0) {
+        for (int i = 0; i < items_.size(); ++i) {
+            const auto& item = items_[i];
+            if (item.type != ClipType::File) continue;
+            bool match = false;
+            if (!batchId.isEmpty() && item.batchId == batchId) {
+                if (index > 0 && item.batchIndex == index) {
+                    match = true;
+                } else if (!fileName.isEmpty() && item.fileName == fileName && (transferId.isEmpty() || item.transferId.isEmpty())) {
+                    match = true;
+                } else if (item.batchTotal == 1 && (transferId.isEmpty() || item.transferId.isEmpty())) {
+                    match = true;
+                }
+            } else if (batchId.isEmpty() && !fileName.isEmpty() && item.fileName == fileName) {
+                match = true;
+            }
+            if (match) {
+                matchedRow = i;
+                break;
+            }
+        }
+    }
+    if (matchedRow >= 0) {
+        auto& item = items_[matchedRow];
+        if (item.transferId.isEmpty() && !transferId.isEmpty()) {
+            item.transferId = transferId;
+        }
+        item.fileStatus = FileStatus::Transferring;
+        item.bytesTransferred = bytesTransferred;
+        if (totalBytes > 0 && item.fileSize <= 0) {
+            item.fileSize = totalBytes;
+        }
+        emit dataChanged(this->index(matchedRow), this->index(matchedRow));
+        return;
+    }
+    addClipFile(fileName, totalBytes > 0 ? totalBytes : bytesTransferred, QString(), QString(), QStringLiteral("phone"), batchId, index > 0 ? index : 1, 1, FileStatus::Transferring, transferId);
     if (!items_.isEmpty()) {
         items_.last().bytesTransferred = bytesTransferred;
         emit dataChanged(this->index(items_.size() - 1), this->index(items_.size() - 1));
     }
 }
 
-void ClipboardHistoryModel::updateFileCompleted(const QString& batchId, int index, const QString& fileName, const QString& localFilePath, qint64 fileSize, const QString& mimeType) {
-    for (int i = 0; i < items_.size(); ++i) {
-        auto& item = items_[i];
-        if (item.type != ClipType::File) continue;
-        bool match = false;
-        if (!batchId.isEmpty() && item.batchId == batchId) {
-            if (index > 0 && item.batchIndex == index) {
-                match = true;
-            } else if (!fileName.isEmpty() && item.fileName == fileName) {
-                match = true;
-            } else if (item.batchTotal == 1) {
-                match = true;
+void ClipboardHistoryModel::updateFileCompleted(const QString& batchId, int index, const QString& fileName, const QString& localFilePath, qint64 fileSize, const QString& mimeType, const QString& transferId) {
+    int matchedRow = -1;
+    if (!transferId.isEmpty()) {
+        for (int i = 0; i < items_.size(); ++i) {
+            if (items_[i].type == ClipType::File && items_[i].transferId == transferId) {
+                matchedRow = i;
+                break;
             }
-        } else if (batchId.isEmpty() && !fileName.isEmpty() && item.fileName == fileName) {
-            match = true;
-        }
-        if (match) {
-            item.fileStatus = FileStatus::Completed;
-            item.localFilePath = localFilePath;
-            if (fileSize > 0) {
-                item.fileSize = fileSize;
-            }
-            item.bytesTransferred = item.fileSize;
-            if (!mimeType.isEmpty()) {
-                item.mimeType = mimeType;
-            }
-            emit dataChanged(this->index(i), this->index(i));
-            saveHistory();
-            return;
         }
     }
-    addClipFile(fileName, fileSize, localFilePath, mimeType, QStringLiteral("phone"), batchId, index > 0 ? index : 1, (index > 0 ? index : 1), FileStatus::Completed);
+    if (matchedRow < 0) {
+        for (int i = 0; i < items_.size(); ++i) {
+            const auto& item = items_[i];
+            if (item.type != ClipType::File) continue;
+            bool match = false;
+            if (!batchId.isEmpty() && item.batchId == batchId) {
+                if (index > 0 && item.batchIndex == index) {
+                    match = true;
+                } else if (!fileName.isEmpty() && item.fileName == fileName && (transferId.isEmpty() || item.transferId.isEmpty())) {
+                    match = true;
+                } else if (item.batchTotal == 1 && (transferId.isEmpty() || item.transferId.isEmpty())) {
+                    match = true;
+                }
+            } else if (batchId.isEmpty() && !fileName.isEmpty() && item.fileName == fileName) {
+                match = true;
+            }
+            if (match) {
+                matchedRow = i;
+                break;
+            }
+        }
+    }
+    if (matchedRow >= 0) {
+        auto& item = items_[matchedRow];
+        if (item.transferId.isEmpty() && !transferId.isEmpty()) {
+            item.transferId = transferId;
+        }
+        item.fileStatus = FileStatus::Completed;
+        item.localFilePath = localFilePath;
+        if (fileSize > 0) {
+            item.fileSize = fileSize;
+        }
+        item.bytesTransferred = item.fileSize;
+        if (!mimeType.isEmpty()) {
+            item.mimeType = mimeType;
+        }
+        emit dataChanged(this->index(matchedRow), this->index(matchedRow));
+        saveHistory();
+        return;
+    }
+    addClipFile(fileName, fileSize, localFilePath, mimeType, QStringLiteral("phone"), batchId, index > 0 ? index : 1, (index > 0 ? index : 1), FileStatus::Completed, transferId);
 }
 
-void ClipboardHistoryModel::updateFileFailed(const QString& batchId, const QString& fileName) {
+void ClipboardHistoryModel::updateFileFailed(const QString& batchId, const QString& fileName, const QString& transferId) {
     bool changed = false;
+    if (!transferId.isEmpty()) {
+        for (int i = 0; i < items_.size(); ++i) {
+            auto& item = items_[i];
+            if (item.type != ClipType::File) continue;
+            if (item.fileStatus == FileStatus::Completed || item.fileStatus == FileStatus::Cancelled) continue;
+            if (item.transferId == transferId) {
+                item.fileStatus = FileStatus::Failed;
+                emit dataChanged(this->index(i), this->index(i));
+                saveHistory();
+                return;
+            }
+        }
+    }
     for (int i = 0; i < items_.size(); ++i) {
         auto& item = items_[i];
         if (item.type != ClipType::File) continue;
