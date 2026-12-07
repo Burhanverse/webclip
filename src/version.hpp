@@ -6,9 +6,9 @@ namespace webclip {
 
 inline constexpr int VERSION_MAJOR = 2;
 inline constexpr int VERSION_MINOR = 1;
-inline constexpr int VERSION_PATCH = 2;
+inline constexpr int VERSION_PATCH = 3;
 
-inline constexpr std::string_view VERSION_STRING = "2.1.2";
+inline constexpr std::string_view VERSION_STRING = "2.1.3";
 inline constexpr std::string_view APP_NAME = "WebClip";
 inline constexpr std::string_view APP_DISPLAY_NAME = "WebClip Sync";
 inline constexpr std::string_view APP_ORGANIZATION = "Burhanverse";
