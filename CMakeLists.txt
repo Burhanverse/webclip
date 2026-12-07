@@ -161,6 +161,8 @@ target_sources(webclip PRIVATE
     src/gui/theme/md3_theme.cpp
     src/gui/models/clipboard_history_model.hpp
     src/gui/models/clipboard_history_model.cpp
+    src/gui/controllers/image_echo_guard.hpp
+    src/gui/controllers/image_echo_guard.cpp
     src/gui/controllers/webclip_controller.hpp
     src/gui/controllers/webclip_controller.cpp
     src/gui/clips/bubble_corners.hpp
@@ -270,6 +272,30 @@ if(WEBCLIP_BUILD_TESTS)
     endif()
     target_include_directories(test_file_transfer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME test_file_transfer COMMAND test_file_transfer)
+
+    add_executable(test_image_echo
+        tests/test_image_echo.cpp
+        src/gui/controllers/image_echo_guard.cpp
+        src/gui/controllers/webclip_controller.cpp
+        src/gui/models/clipboard_history_model.cpp
+        src/gui/theme/md3_theme.cpp
+        src/gui/theme/matugen_watcher.cpp
+        src/gui/theme/matugen_loader.cpp
+        src/gui/util/style_core_font.cpp
+    )
+    target_link_libraries(test_image_echo PRIVATE
+        webclip_core
+        Qt6::Test
+        Qt6::Core
+        Qt6::Gui
+        Qt6::Widgets
+        Qt6::Network
+    )
+    target_include_directories(test_image_echo PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/gui
+    )
+    add_test(NAME test_image_echo COMMAND test_image_echo)
 endif()
 
 install(TARGETS webclip

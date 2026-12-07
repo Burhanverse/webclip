@@ -22,16 +22,20 @@
 #include <unordered_map>
 #include "../models/clipboard_history_model.hpp"
 #include "../theme/matugen_watcher.hpp"
+#include "image_echo_guard.hpp"
 #include "../../clipboard/clipboard.hpp"
 #include "../../net/http_client.hpp"
 #include "../../net/file_download_manager.hpp"
 #include "../../net/file_upload_manager.hpp"
 #include "../../version.hpp"
 
+class TestImageEcho;
+
 namespace webclip {
 
 class WebClipController : public QObject {
     Q_OBJECT
+    friend class ::TestImageEcho;
 
     Q_PROPERTY(bool connected READ connected NOTIFY connectedChanged)
     Q_PROPERTY(bool connecting READ connecting NOTIFY connectingChanged)
@@ -227,11 +231,7 @@ private:
     QString lastRemoteText_;
     QString lastLocalText_;
     int64_t lastTextTimeMs_ = 0;
-    QString lastRemoteImgHash_;
-    QString lastLocalImgHash_;
-    QString lastRemotePixelFp_;
-    QString lastLocalPixelFp_;
-    int64_t lastImgTimeMs_ = 0;
+    ImageEchoGuard imageEchoGuard_;
 
     std::deque<std::string> handledClipIds_;
     std::unordered_set<std::string> handledClipIdSet_;
@@ -255,8 +255,7 @@ private:
     void markClipIdHandled(const std::string& clipId);
     bool shouldSuppressText(const QString& text, int64_t nowMs, int64_t windowMs = 3000);
     void markTextApplied(const QString& text, int64_t nowMs);
-    bool shouldSuppressImage(const QString& hash, const QString& pixelFp, int64_t nowMs, int64_t windowMs = 3000);
-    void markImageApplied(const QString& hash, const QString& pixelFp, int64_t nowMs);
+    void applyRemoteImageToClipboard(const QImage& qimg, const QString& fileUrl, const QString& mimeQ);
 
     QProcess* waylandWatcherProcess_ = nullptr;
     QProcess* wlCopyProcess_ = nullptr;

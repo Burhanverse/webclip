@@ -104,93 +104,15 @@ void WebClipController::markClipIdHandled(const std::string& clipId) {
 }
 
 QString WebClipController::computeImageHash(const QByteArray& data) {
-    const int64_t len = data.size();
-    if (len == 0) return "";
-    uint64_t hash = 14695981039346656037ULL;
-    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(data.constData());
-
-    if (len > 65536) {
-        // Fast sampled hash for large images:
-        // Sample head 8KB
-        const int64_t headLen = 8192;
-        for (int64_t i = 0; i < headLen; i += 8) {
-            uint64_t w;
-            std::memcpy(&w, ptr + i, 8);
-            hash ^= w;
-            hash *= 1099511628211ULL;
-        }
-        // Sample tail 8KB
-        const int64_t tailStart = len - 8192;
-        for (int64_t i = tailStart; i + 8 <= len; i += 8) {
-            uint64_t w;
-            std::memcpy(&w, ptr + i, 8);
-            hash ^= w;
-            hash *= 1099511628211ULL;
-        }
-        // Sample body across middle in strides
-        const int64_t midSpan = tailStart - headLen;
-        if (midSpan > 0) {
-            const int64_t step = std::max<int64_t>(8, (midSpan / 1024) & ~7ULL);
-            for (int64_t i = headLen; i + 8 <= tailStart; i += step) {
-                uint64_t w;
-                std::memcpy(&w, ptr + i, 8);
-                hash ^= w;
-                hash *= 1099511628211ULL;
-            }
-        }
-    } else {
-        int64_t i = 0;
-        for (; i + 8 <= len; i += 8) {
-            uint64_t w;
-            std::memcpy(&w, ptr + i, 8);
-            hash ^= w;
-            hash *= 1099511628211ULL;
-        }
-        for (; i < len; ++i) {
-            hash ^= ptr[i];
-            hash *= 1099511628211ULL;
-        }
-    }
-    return QString::number(hash, 16) + "-" + QString::number(len);
+    return ImageFingerprint::computeRawHash(data);
 }
 
 QString WebClipController::computePixelFingerprint(const QImage& img) {
-    if (img.isNull()) return "";
-    constexpr int kMaxDim = 256;
-    QSize target = img.size();
-    if (target.width() > kMaxDim || target.height() > kMaxDim) {
-        target.scale(kMaxDim, kMaxDim, Qt::KeepAspectRatio);
-    }
-    const QImage sampled = (target == img.size())
-        ? img
-        : img.scaled(target, Qt::IgnoreAspectRatio, Qt::FastTransformation);
-    const QImage converted = sampled.convertToFormat(QImage::Format_RGBA8888);
-    uint64_t hash = 14695981039346656037ULL;
-    hash ^= static_cast<uint64_t>(img.width());
-    hash *= 1099511628211ULL;
-    hash ^= static_cast<uint64_t>(img.height());
-    hash *= 1099511628211ULL;
-
-    const uint8_t* bits = converted.constBits();
-    int64_t byteCount = converted.sizeInBytes();
-    int64_t step = std::max<int64_t>(1, byteCount / 16384);
-    for (int64_t i = 0; i < byteCount; i += step) {
-        hash ^= bits[i];
-        hash *= 1099511628211ULL;
-    }
-
-    return "px:" + QString::number(img.width()) + "x" + QString::number(img.height()) + "-" + QString::number(hash, 16);
+    return ImageFingerprint::fromImage(img).summaryKey();
 }
 
 QString WebClipController::computePixelFingerprint(const QByteArray& data) {
-    if (data.isEmpty()) return "";
-    QImageReader reader;
-    reader.setAutoTransform(true);
-    QBuffer buf;
-    buf.setBuffer(const_cast<QByteArray*>(&data));
-    buf.open(QIODevice::ReadOnly);
-    reader.setDevice(&buf);
-    return computePixelFingerprint(reader.read());
+    return ImageFingerprint::fromBytes(data).summaryKey();
 }
 
 QString WebClipController::normalizeText(const QString& text) {
@@ -314,26 +236,32 @@ void WebClipController::markTextApplied(const QString& text, int64_t nowMs) {
                 escapeForLog(text) + QStringLiteral("' at ") + QString::number(nowMs));
 }
 
-bool WebClipController::shouldSuppressImage(const QString& hash, const QString& pixelFp, int64_t nowMs, int64_t windowMs) {
-    Q_UNUSED(nowMs);
-    Q_UNUSED(windowMs);
-    std::lock_guard<std::mutex> guard(syncLock_);
-    if (!hash.isEmpty()) {
-        if (hash == lastLocalImgHash_ || hash == lastRemoteImgHash_) return true;
+void WebClipController::applyRemoteImageToClipboard(const QImage& qimg, const QString& fileUrl, const QString& mimeQ) {
+    if (qimg.isNull()) {
+        return;
     }
-    if (!pixelFp.isEmpty()) {
-        if (pixelFp == lastLocalPixelFp_ || pixelFp == lastRemotePixelFp_) return true;
+    if (QGuiApplication::clipboard()) {
+        QGuiApplication::clipboard()->setImage(qimg, QClipboard::Clipboard);
+    } else if (nativeClipboard_) {
+        QByteArray diskBytes;
+        if (!fileUrl.isEmpty()) {
+            QString localPath = QUrl(fileUrl).toLocalFile();
+            QFile f(localPath);
+            if (f.open(QIODevice::ReadOnly)) {
+                diskBytes = f.readAll();
+                f.close();
+            }
+        }
+        if (diskBytes.isEmpty()) {
+            QBuffer buf(&diskBytes);
+            buf.open(QIODevice::WriteOnly);
+            qimg.save(&buf, "PNG");
+        }
+        if (!diskBytes.isEmpty()) {
+            std::vector<uint8_t> stdBytes(diskBytes.begin(), diskBytes.end());
+            nativeClipboard_->set_image(stdBytes, mimeQ.isEmpty() ? std::string("image/png") : mimeQ.toStdString());
+        }
     }
-    return false;
-}
-
-void WebClipController::markImageApplied(const QString& hash, const QString& pixelFp, int64_t nowMs) {
-    std::lock_guard<std::mutex> guard(syncLock_);
-    lastLocalImgHash_ = hash;
-    lastRemoteImgHash_ = hash;
-    lastLocalPixelFp_ = pixelFp;
-    lastRemotePixelFp_ = pixelFp;
-    lastImgTimeMs_ = nowMs;
 }
 
 WebClipController::WebClipController(QObject* parent)
@@ -550,10 +478,7 @@ void WebClipController::captureClipboardToHistory() {
         QBuffer buf(&ba);
         buf.open(QIODevice::WriteOnly);
         img.save(&buf, "PNG");
-        {
-            std::lock_guard<std::mutex> guard(syncLock_);
-            lastLocalImgHash_ = computeImageHash(ba);
-        }
+        imageEchoGuard_.recordKnown(ImageFingerprint::fromImage(img, computeImageHash(ba)));
         clipModel_.addClipImage(saveImageBytesToCache(ba, "image/png"), "image/png", ba.size(), "local");
         return;
     }
@@ -931,15 +856,13 @@ void WebClipController::connectToPortal() {
                 self->hasOfflineCopy_ = false;
 
                 if (preferLocal) {
-                    std::lock_guard<std::mutex> guard(self->syncLock_);
-                    self->lastLocalText_.clear();
-                    self->lastLocalImgHash_.clear();
-                    self->lastLocalPixelFp_.clear();
-                    self->lastRemoteText_.clear();
-                    self->lastRemoteImgHash_.clear();
-                    self->lastRemotePixelFp_.clear();
-                    self->lastTextTimeMs_ = 0;
-                    self->lastImgTimeMs_ = 0;
+                    {
+                        std::lock_guard<std::mutex> guard(self->syncLock_);
+                        self->lastLocalText_.clear();
+                        self->lastRemoteText_.clear();
+                        self->lastTextTimeMs_ = 0;
+                    }
+                    self->imageEchoGuard_.clearKnown();
                 } else if (hasImage) {
                     std::string imageUrl = stateJson.get_string("imageUrl");
                     std::string mimeType = stateJson.get_string("mimeType");
@@ -952,42 +875,22 @@ void WebClipController::connectToPortal() {
                         QByteArray bytes(reinterpret_cast<const char*>(imgResp.binary_body.data()), static_cast<int>(imgResp.binary_body.size()));
                         std::vector<uint8_t>().swap(imgResp.binary_body);
 
-                        QImage qimg;
-                        qimg.loadFromData(bytes);
-                        QString pixelFp = computePixelFingerprint(qimg);
+                        QImage qimg = ImageFingerprint::decodeNormalizedImage(bytes);
                         QString hash = computeImageHash(bytes);
-                        {
-                            std::lock_guard<std::mutex> guard(self->syncLock_);
-                            if (hash == self->lastRemoteImgHash_) return;
+                        ImageFingerprint fp = ImageFingerprint::fromImage(qimg, hash);
+                        if (self->imageEchoGuard_.isKnownEcho(fp)) {
+                            return;
                         }
                         int byteSize = bytes.size();
                         QString fileUrl = saveImageBytesToCache(bytes, QString::fromStdString(mimeType));
                         QString mimeQ = QString::fromStdString(mimeType);
                         QByteArray().swap(bytes);
 
-                        int64_t nowMs = QDateTime::currentMSecsSinceEpoch();
-                        self->markImageApplied(hash, pixelFp, nowMs);
+                        self->imageEchoGuard_.recordKnown(fp);
 
                         QMetaObject::invokeMethod(self.data(), [self, fileUrl, qimg, mimeQ, byteSize]() {
                             if (!self) return;
-                            if (!qimg.isNull()) {
-                                self->suppressNextLocalChange_.store(true);
-                                if (QGuiApplication::clipboard()) {
-                                    QGuiApplication::clipboard()->setImage(qimg, QClipboard::Clipboard);
-                                } else if (self->nativeClipboard_) {
-                                    QString localPath = QUrl(fileUrl).toLocalFile();
-                                    QFile f(localPath);
-                                    QByteArray diskBytes;
-                                    if (f.open(QIODevice::ReadOnly)) {
-                                        diskBytes = f.readAll();
-                                        f.close();
-                                    }
-                                    if (!diskBytes.isEmpty()) {
-                                        std::vector<uint8_t> stdBytes(diskBytes.begin(), diskBytes.end());
-                                        self->nativeClipboard_->set_image(stdBytes, mimeQ.toStdString());
-                                    }
-                                }
-                            }
+                            self->applyRemoteImageToClipboard(qimg, fileUrl, mimeQ);
                             self->clipModel_.addClipImage(fileUrl, mimeQ, byteSize, "phone");
                         });
                     }).detach();
@@ -1201,11 +1104,14 @@ void WebClipController::startSseListener() {
 
                                 if (bytes.isEmpty()) return;
 
-                                QImage qimg;
-                                qimg.loadFromData(bytes);
-                                QString pixelFp = computePixelFingerprint(qimg);
+                                QImage qimg = ImageFingerprint::decodeNormalizedImage(bytes);
                                 QString hash = computeImageHash(bytes);
-                                c->markImageApplied(hash, pixelFp, nowMs);
+                                ImageFingerprint fp = ImageFingerprint::fromImage(qimg, hash);
+                                if (c->imageEchoGuard_.isKnownEcho(fp)) {
+                                    WEBCLIP_LOG(QStringLiteral("[EchoSuppression] Suppressed echoed remote image ") + fp.summaryKey());
+                                    return;
+                                }
+                                c->imageEchoGuard_.recordKnown(fp);
 
                                 QString fileUrl = saveImageBytesToCache(bytes, QString::fromStdString(mimeType));
                                 int byteSize = bytes.size();
@@ -1222,24 +1128,7 @@ void WebClipController::startSseListener() {
                                 QMetaObject::invokeMethod(c, [self, fileUrl, qimg = std::move(qimg), mimeQ, sourceQ, byteSize]() {
                                     WebClipController* c = self.data();
                                     if (!c) return;
-                                    if (!qimg.isNull()) {
-                                        c->suppressNextLocalChange_.store(true);
-                                        if (QGuiApplication::clipboard()) {
-                                            QGuiApplication::clipboard()->setImage(qimg, QClipboard::Clipboard);
-                                        } else if (c->nativeClipboard_) {
-                                            QString localPath = QUrl(fileUrl).toLocalFile();
-                                            QFile f(localPath);
-                                            QByteArray diskBytes;
-                                            if (f.open(QIODevice::ReadOnly)) {
-                                                diskBytes = f.readAll();
-                                                f.close();
-                                            }
-                                            if (!diskBytes.isEmpty()) {
-                                                std::vector<uint8_t> stdBytes(diskBytes.begin(), diskBytes.end());
-                                                c->nativeClipboard_->set_image(stdBytes, mimeQ.toStdString());
-                                            }
-                                        }
-                                    }
+                                    c->applyRemoteImageToClipboard(qimg, fileUrl, mimeQ);
 
                                     c->clipModel_.addClipImage(fileUrl, mimeQ, byteSize, sourceQ);
                                     emit c->clipReceived("[Image]", sourceQ);
@@ -1267,11 +1156,14 @@ void WebClipController::startSseListener() {
                                 QByteArray bytes(reinterpret_cast<const char*>(imgResp.binary_body.data()), static_cast<int>(imgResp.binary_body.size()));
                                 std::vector<uint8_t>().swap(imgResp.binary_body);
 
-                                QImage qimg;
-                                qimg.loadFromData(bytes);
-                                QString pixelFp = computePixelFingerprint(qimg);
+                                QImage qimg = ImageFingerprint::decodeNormalizedImage(bytes);
                                 QString hash = computeImageHash(bytes);
-                                c->markImageApplied(hash, pixelFp, nowMs);
+                                ImageFingerprint fp = ImageFingerprint::fromImage(qimg, hash);
+                                if (c->imageEchoGuard_.isKnownEcho(fp)) {
+                                    WEBCLIP_LOG(QStringLiteral("[EchoSuppression] Suppressed echoed remote image ") + fp.summaryKey());
+                                    return;
+                                }
+                                c->imageEchoGuard_.recordKnown(fp);
 
                                 QString fileUrl = saveImageBytesToCache(bytes, QString::fromStdString(mimeType));
                                 int byteSize = bytes.size();
@@ -1282,24 +1174,7 @@ void WebClipController::startSseListener() {
                                 QMetaObject::invokeMethod(c, [self, fileUrl, qimg, mimeQ, sourceQ, byteSize]() {
                                     WebClipController* c = self.data();
                                     if (!c) return;
-                                    if (!qimg.isNull()) {
-                                        c->suppressNextLocalChange_.store(true);
-                                        if (QGuiApplication::clipboard()) {
-                                            QGuiApplication::clipboard()->setImage(qimg, QClipboard::Clipboard);
-                                        } else if (c->nativeClipboard_) {
-                                            QString localPath = QUrl(fileUrl).toLocalFile();
-                                            QFile f(localPath);
-                                            QByteArray diskBytes;
-                                            if (f.open(QIODevice::ReadOnly)) {
-                                                diskBytes = f.readAll();
-                                                f.close();
-                                            }
-                                            if (!diskBytes.isEmpty()) {
-                                                std::vector<uint8_t> stdBytes(diskBytes.begin(), diskBytes.end());
-                                                c->nativeClipboard_->set_image(stdBytes, mimeQ.toStdString());
-                                            }
-                                        }
-                                    }
+                                    c->applyRemoteImageToClipboard(qimg, fileUrl, mimeQ);
 
                                     c->clipModel_.addClipImage(fileUrl, mimeQ, byteSize, sourceQ);
                                     emit c->clipReceived("[Image]", sourceQ);
@@ -1542,19 +1417,6 @@ void WebClipController::onClipboardDataChanged() {
     WEBCLIP_LOG(QStringLiteral("[Clipboard:Signal] QClipboard::dataChanged received"));
     if (!autoSync_) return;
 
-    int64_t nowMs = QDateTime::currentMSecsSinceEpoch();
-    bool flagSuppressed = suppressNextLocalChange_.exchange(false);
-    bool timeSuppressed = (nowMs < suppressUntilMs_.load());
-
-    if (flagSuppressed || timeSuppressed) {
-        WEBCLIP_LOG(QStringLiteral("[Clipboard] onClipboardDataChanged suppressed (flag=") +
-                    (flagSuppressed ? QStringLiteral("true") : QStringLiteral("false")) +
-                    QStringLiteral(", timeSuppressed=") +
-                    (timeSuppressed ? QStringLiteral("true") : QStringLiteral("false")) +
-                    QStringLiteral(")"));
-        return;
-    }
-
     if (!connected_) {
         captureClipboardToHistory();
         hasOfflineCopy_ = true;
@@ -1591,19 +1453,13 @@ void WebClipController::onClipboardDataChanged() {
                     if (ba.isEmpty()) return;
 
                     QString hash = computeImageHash(ba);
-                    QString pixelFp = !directImg.isNull()
-                        ? computePixelFingerprint(directImg)
-                        : computePixelFingerprint(ba);
+                    ImageFingerprint fp = !directImg.isNull()
+                        ? ImageFingerprint::fromImage(directImg, hash)
+                        : ImageFingerprint::fromBytes(ba, hash);
 
-                    if (shouldSuppressImage(hash, pixelFp, nowMs, 2000)) {
+                    if (imageEchoGuard_.isKnownEcho(fp)) {
+                        WEBCLIP_LOG(QStringLiteral("[EchoSuppression] Suppressed local image echo ") + fp.summaryKey());
                         return;
-                    }
-
-                    {
-                        std::lock_guard<std::mutex> guard(syncLock_);
-                        lastLocalImgHash_ = hash;
-                        lastLocalPixelFp_ = pixelFp;
-                        lastImgTimeMs_ = nowMs;
                     }
 
                     pushImageBytes(ba, mime);
@@ -1611,6 +1467,19 @@ void WebClipController::onClipboardDataChanged() {
                 }
             }
         }
+    }
+
+    int64_t nowMs = QDateTime::currentMSecsSinceEpoch();
+    bool flagSuppressed = suppressNextLocalChange_.exchange(false);
+    bool timeSuppressed = (nowMs < suppressUntilMs_.load());
+
+    if (flagSuppressed || timeSuppressed) {
+        WEBCLIP_LOG(QStringLiteral("[Clipboard] onClipboardDataChanged suppressed (flag=") +
+                    (flagSuppressed ? QStringLiteral("true") : QStringLiteral("false")) +
+                    QStringLiteral(", timeSuppressed=") +
+                    (timeSuppressed ? QStringLiteral("true") : QStringLiteral("false")) +
+                    QStringLiteral(")"));
+        return;
     }
 
     const bool isWayland = !qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY") ||
@@ -1673,16 +1542,13 @@ void WebClipController::onClipboardDataChanged() {
 
 void WebClipController::handleNativeImage(ClipboardImage img) {
     if (!img.valid || img.data.empty()) return;
-    int64_t nowMs = QDateTime::currentMSecsSinceEpoch();
     QByteArray ba(reinterpret_cast<const char*>(img.data.data()), static_cast<int>(img.data.size()));
-    QString hash = computeImageHash(ba);
-    QString pixelFp = computePixelFingerprint(ba);
+    ImageFingerprint fp = ImageFingerprint::fromBytes(ba, computeImageHash(ba));
 
-    if (shouldSuppressImage(hash, pixelFp, nowMs, 2000)) {
+    if (imageEchoGuard_.isKnownEcho(fp)) {
         return;
     }
 
-    markImageApplied(hash, pixelFp, nowMs);
     pushImageBytes(ba, QString::fromStdString(img.mime_type.empty() ? "image/png" : img.mime_type));
 }
 
@@ -1726,14 +1592,12 @@ void WebClipController::handleNativeText(QString current) {
 
         if (isPng || isJpg || isGif || isWebp) {
             QString mime = isPng ? "image/png" : (isJpg ? "image/jpeg" : (isGif ? "image/gif" : "image/webp"));
-            QString hash = computeImageHash(rawBytes);
-            QString pixelFp = computePixelFingerprint(rawBytes);
+            ImageFingerprint fp = ImageFingerprint::fromBytes(rawBytes, computeImageHash(rawBytes));
 
-            if (shouldSuppressImage(hash, pixelFp, nowMs, 2000)) {
+            if (imageEchoGuard_.isKnownEcho(fp)) {
                 return;
             }
 
-            markImageApplied(hash, pixelFp, nowMs);
             pushImageBytes(rawBytes, mime);
             return;
         }
@@ -1759,12 +1623,10 @@ void WebClipController::handleNativeText(QString current) {
                         bool fileIsWebp = (fileBytes.size() >= 12 && fu[0] == 'R' && fu[1] == 'I' && fu[2] == 'F' && fu[3] == 'F' && fu[8] == 'W' && fu[9] == 'E' && fu[10] == 'B' && fu[11] == 'P');
                         if (fileIsPng || fileIsJpg || fileIsWebp) {
                             QString mime = fileIsPng ? QStringLiteral("image/png") : (fileIsJpg ? QStringLiteral("image/jpeg") : QStringLiteral("image/webp"));
-                            QString hash = computeImageHash(fileBytes);
-                            QString pixelFp = computePixelFingerprint(fileBytes);
-                            if (shouldSuppressImage(hash, pixelFp, nowMs, 2000)) {
+                            ImageFingerprint fp = ImageFingerprint::fromBytes(fileBytes, computeImageHash(fileBytes));
+                            if (imageEchoGuard_.isKnownEcho(fp)) {
                                 return;
                             }
-                            markImageApplied(hash, pixelFp, nowMs);
                             markTextApplied(current, nowMs);
                             pushImageBytes(fileBytes, mime);
                             return;
@@ -2577,6 +2439,14 @@ bool WebClipController::pushImageBytes(const QByteArray& bytes, const QString& m
         return false;
     }
 
+    ImageFingerprint fp = ImageFingerprint::fromBytes(bytes, computeImageHash(bytes));
+    bool loopTripped = false;
+    if (!imageEchoGuard_.tryBeginOutgoingPush(fp, QDateTime::currentMSecsSinceEpoch(), loopTripped)) {
+        WEBCLIP_LOG(QStringLiteral("[EchoSuppression] Loop breaker tripped for image ") + fp.summaryKey());
+        emit showToast(QStringLiteral("Image sync paused: repeated image loop detected"), true);
+        return false;
+    }
+
     std::string cId = clipId.isEmpty() ? generateClipId() : clipId.toStdString();
     markClipIdHandled(cId);
 
@@ -2650,16 +2520,11 @@ bool WebClipController::pushCurrentClipboard() {
                     }
                     if (ba.isEmpty()) return false;
                     QString hash = computeImageHash(ba);
-                    QString pixelFp = !directImg.isNull() ? computePixelFingerprint(directImg) : computePixelFingerprint(ba);
+                    ImageFingerprint fp = !directImg.isNull()
+                        ? ImageFingerprint::fromImage(directImg, hash)
+                        : ImageFingerprint::fromBytes(ba, hash);
 
-                    if (shouldSuppressImage(hash, pixelFp, nowMs, 2000)) return false;
-
-                    {
-                        std::lock_guard<std::mutex> guard(syncLock_);
-                        lastLocalImgHash_ = hash;
-                        lastLocalPixelFp_ = pixelFp;
-                        lastImgTimeMs_ = nowMs;
-                    }
+                    if (imageEchoGuard_.isKnownEcho(fp)) return false;
 
                     return pushImageBytes(ba, mime);
                 }
@@ -2671,17 +2536,9 @@ bool WebClipController::pushCurrentClipboard() {
         ClipboardImage local_img = nativeClipboard_->get_image();
         if (local_img.valid && !local_img.data.empty()) {
             QByteArray ba(reinterpret_cast<const char*>(local_img.data.data()), static_cast<int>(local_img.data.size()));
-            QString hash = computeImageHash(ba);
-            QString pixelFp = computePixelFingerprint(ba);
+            ImageFingerprint fp = ImageFingerprint::fromBytes(ba, computeImageHash(ba));
 
-            if (shouldSuppressImage(hash, pixelFp, nowMs, 2000)) return false;
-
-            {
-                std::lock_guard<std::mutex> guard(syncLock_);
-                lastLocalImgHash_ = hash;
-                lastLocalPixelFp_ = pixelFp;
-                lastImgTimeMs_ = nowMs;
-            }
+            if (imageEchoGuard_.isKnownEcho(fp)) return false;
 
             return pushImageBytes(ba, QString::fromStdString(local_img.mime_type.empty() ? "image/png" : local_img.mime_type));
         }
@@ -2706,17 +2563,9 @@ bool WebClipController::pushCurrentClipboard() {
         bool isWebp = (rawBytes.size() >= 12 && u[0] == 'R' && u[1] == 'I' && u[2] == 'F' && u[3] == 'F' && u[8] == 'W' && u[9] == 'E' && u[10] == 'B' && u[11] == 'P');
         if (isPng || isJpg || isGif || isWebp) {
             QString mime = isPng ? "image/png" : (isJpg ? "image/jpeg" : (isGif ? "image/gif" : "image/webp"));
-            QString hash = computeImageHash(rawBytes);
-            QString pixelFp = computePixelFingerprint(rawBytes);
+            ImageFingerprint fp = ImageFingerprint::fromBytes(rawBytes, computeImageHash(rawBytes));
 
-            if (shouldSuppressImage(hash, pixelFp, nowMs, 2000)) return false;
-
-            {
-                std::lock_guard<std::mutex> guard(syncLock_);
-                lastLocalImgHash_ = hash;
-                lastLocalPixelFp_ = pixelFp;
-                lastImgTimeMs_ = nowMs;
-            }
+            if (imageEchoGuard_.isKnownEcho(fp)) return false;
 
             return pushImageBytes(rawBytes, mime);
         }
@@ -2739,8 +2588,6 @@ void WebClipController::copyToClipboard(const QString& text) {
         lastLocalText_ = text;
         lastRemoteText_ = text;
         lastTextTimeMs_ = nowMs;
-        lastLocalImgHash_.clear();
-        lastLocalPixelFp_.clear();
     }
     suppressNextLocalChange_.store(true);
     suppressUntilMs_.store(nowMs + 1500);
@@ -2779,25 +2626,15 @@ void WebClipController::copyImageToClipboard(int index) {
 
     if (bytes.isEmpty()) return;
 
-    QImage qimg;
-    qimg.loadFromData(bytes);
-    QString hash = computeImageHash(bytes);
-    QString pixelFp = computePixelFingerprint(qimg);
+    QImage qimg = ImageFingerprint::decodeNormalizedImage(bytes);
+    imageEchoGuard_.recordKnown(ImageFingerprint::fromImage(qimg, computeImageHash(bytes)));
     {
         std::lock_guard<std::mutex> guard(syncLock_);
-        lastLocalImgHash_ = hash;
-        lastLocalPixelFp_ = pixelFp;
         lastLocalText_.clear();
     }
 
     if (!qimg.isNull()) {
-        suppressNextLocalChange_.store(true);
-        if (QGuiApplication::clipboard()) {
-            QGuiApplication::clipboard()->setImage(qimg, QClipboard::Clipboard);
-        } else if (nativeClipboard_) {
-            std::vector<uint8_t> stdBytes(bytes.begin(), bytes.end());
-            nativeClipboard_->set_image(stdBytes, "image/png");
-        }
+        applyRemoteImageToClipboard(qimg, QString(), QStringLiteral("image/png"));
     }
     emit showToast("Copied image to clipboard", false);
 }
